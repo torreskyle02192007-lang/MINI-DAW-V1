@@ -4,7 +4,7 @@ class MiniDawApplication : public juce::JUCEApplication
 {
 public:
     const juce::String getApplicationName() override    { return "Mini DAW"; }
-    const juce::String getApplicationVersion() override { return "0.6.0"; }
+    const juce::String getApplicationVersion() override { return JUCE_APPLICATION_VERSION_STRING; }
     bool moreThanOneInstanceAllowed() override          { return true; }
 
     void initialise (const juce::String&) override
@@ -40,6 +40,14 @@ private:
             setResizeLimits (900, 560, 4000, 4000);
             centreWithSize (getWidth(), getHeight());
             setVisible (true);
+        }
+
+        bool keyPressed (const juce::KeyPress& key) override
+        {
+            auto& desktop = juce::Desktop::getInstance();
+            if (key.getKeyCode() == juce::KeyPress::F11Key) { daw::toggleFullScreen (this); return true; }
+            if (key == juce::KeyPress::escapeKey && desktop.getKioskModeComponent() == this) { daw::toggleFullScreen (this); return true; }
+            return DocumentWindow::keyPressed (key);
         }
 
         void closeButtonPressed() override { juce::JUCEApplication::getInstance()->systemRequestedQuit(); }

@@ -1,5 +1,6 @@
 #pragma once
 #include "Theme.h"
+#include "../Curves.h"
 
 namespace daw
 {
@@ -18,17 +19,27 @@ public:
         setResizeLimits (360, 220, 2600, 1800);
         setContentNonOwned (&panel, false);
         setBounds (initialBounds);
-        setVisible (true);
+        juce::Desktop::getInstance().getAnimator().fadeIn (this, 180);
         toFront (true);
     }
 
+    bool keyPressed (const juce::KeyPress& key) override
+    {
+        if (key.getKeyCode() == juce::KeyPress::F11Key) { toggleFullScreen (this); return true; }
+        return juce::DocumentWindow::keyPressed (key);
+    }
+
+    ~FloatingPanelWindow() override { leaveFullScreen(); }
+
     void closeButtonPressed() override
     {
+        leaveFullScreen();
         setVisible (false);
         if (closeCallback) closeCallback();
     }
 
 private:
+    void leaveFullScreen() { if (juce::Desktop::getInstance().getKioskModeComponent() == this) toggleFullScreen (this); }
     std::function<void()> closeCallback;
     JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR (FloatingPanelWindow)
 };

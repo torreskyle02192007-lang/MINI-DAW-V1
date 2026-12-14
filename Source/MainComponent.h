@@ -9,12 +9,16 @@
 #include "UI/PlaylistView.h"
 #include "UI/PianoRoll.h"
 #include "UI/RecordPanel.h"
+#include "UI/RecordingStudio.h"
+#include "UI/Arranger.h"
 #include "UI/MixerPanel.h"
 #include "UI/SettingsDialog.h"
 #include "UI/StudioTools.h"
+#include "UI/AutomationStudio.h"
 #include "UI/MidiStudio.h"
 #include "UI/FloatingPanelWindow.h"
-#include "AdvancedWorkflowUI.h"
+#include "AdvancedWorkflow.h"
+#include "UI/ArrangementCanvas.h"
 
 namespace daw
 {
@@ -23,6 +27,7 @@ class MainComponent : public juce::Component, public juce::MenuBarModel, private
 public:
     MainComponent()
     {
+        setLookAndFeel (&theme::workstationLookAndFeel);
         addAndMakeVisible (menuBar);
         addAndMakeVisible (transport);
         addAndMakeVisible (rack);
@@ -44,7 +49,8 @@ public:
         const bool previousSessionWasUnclean = sessionMarkerFile().existsAsFile();
         sessionMarkerFile().replaceWithText ("MiniDAW session active");
         lastHistorySnapshot = captureFullState();
-        startTimerHz (10); // history polling at 10 Hz; autosave itself remains every 15 seconds
+        loadKeyboardShortcuts();
+        startTimerHz (10); // history polling at 10 Hz; recovery snapshot every 15 seconds, rotating backup every 5 minutes
         if (previousSessionWasUnclean && recoveryFile().existsAsFile())
         {
             juce::Component::SafePointer<MainComponent> safe (this);
@@ -64,18 +70,19 @@ public:
         writeRecoverySnapshot();
         sessionMarkerFile().deleteFile(); // a clean shutdown must not trigger a crash-recovery prompt
         menuBar.setModel (nullptr);
+        setLookAndFeel (nullptr);
         deviceManager.removeMidiInputCallback (juce::String(), &engine);
         deviceManager.removeAudioCallback (&engine);   // stop the audio thread before anything else dies
     }
+
 
     void paint (juce::Graphics& g) override { g.fillAll (theme::background); }
 
     bool keyPressed (const juce::KeyPress& key) override
     {
-        if (key.getModifiers().isCtrlDown() && (key.getKeyCode() == 'Z' || key.getKeyCode() == 'z'))
-        { undoFullProject(); return true; }
-        if (key.getModifiers().isCtrlDown() && (key.getKeyCode() == 'Y' || key.getKeyCode() == 'y'))
-        { redoFullProject(); return true; }
+        if (matchesShortcut (key, undoShortcut)) { undoFullProject(); return true; }
+        if (matchesShortcut (key, redoShortcut)) { redoFullProject(); return true; }
+        if (matchesShortcut (key, saveShortcut)) { if (currentFile != juce::File()) saveTo (currentFile); else saveAs(); return true; }
         return false;
     }
 
@@ -113,10 +120,16 @@ public:
                 m.addItem (cmdSave,   "Save");
                 m.addItem (cmdSaveAs, "Save as...");
                 m.addItem (cmdExportMidi, "Export MIDI...");
+                m.addItem (cmdRenderAudio, "Render full song to audio...");
+                m.addItem (cmdExportMaster, "Professional Export & Mastering...");
                 m.addSeparator();
                 m.addItem (cmdExit,   "Exit");
                 m.addSeparator();
                 m.addItem (cmdRecover, "Recover autosave...");
+                m.addSeparator();
+                m.addItem (cmdTemplateBeat, "New from template: Beat sketch");
+                m.addItem (cmdTemplateSong, "New from template: Song arrangement");
+                m.addItem (cmdTemplateAmbient, "New from template: Ambient");
                 break;
             case 1:
                 m.addItem (cmdClonePattern, "Clone pattern (into next slot)");
@@ -125,6 +138,9 @@ public:
                 break;
             case 2:
                 m.addItem (cmdPianoRoll, "Piano roll (polyphonic MIDI)");
+                m.addItem (cmdArranger, "Arranger...");
+                m.addItem (cmdRecStudio, "Recording Studio...");
+                m.addItem (cmdAdvancedAutomation, "Automation Studio...");
                 m.addSeparator();
                 m.addItem (cmdPluginRack, "VST3 Plugin Manager...");
                 m.addItem (cmdStudioTools, "Automation & Mastering...");
@@ -132,6 +148,7 @@ public:
                 m.addItem (cmdSampler, "Sampler Rack...");
                 m.addItem (cmdSynthPatch, "Built-in Synth Patch...");
                 m.addItem (cmdMidiStudio, "Tank-G / USB MIDI Studio...");
+                m.addItem (cmdSampleBrowser, "Searchable Sound Library...");
                 m.addSeparator();
                 m.addItem (cmdDetachRack, "Detach Channel Rack");
                 m.addItem (cmdDetachPlaylist, "Detach Playlist");
@@ -142,6 +159,7 @@ public:
                 break;
             case 3:
                 m.addItem (cmdAudioSettings, "Audio / MIDI settings...");
+                m.addItem (cmdShortcuts, "Customize keyboard shortcuts...");
                 break;
             case 4:
                 m.addItem (cmdAbout, "About");
@@ -162,13 +180,31 @@ public:
             case cmdSave:           if (currentFile != juce::File()) saveTo (currentFile); else saveAs(); break;
             case cmdSaveAs:         saveAs(); break;
             case cmdExportMidi:     exportMidi(); break;
+            case cmdRenderAudio:    renderAudio(); break;
+            case cmdExportMaster: showExportMastering(); break;
             case cmdExit:           juce::JUCEApplication::getInstance()->systemRequestedQuit(); break;
             case cmdAdvanced:       showAdvancedWorkflow(); break;
             case cmdRecover:        recoverAutosave(); break;
+            case cmdTemplateBeat:   newProjectTemplate (0); break;
+            case cmdTemplateSong:   newProjectTemplate (1); break;
+            case cmdTemplateAmbient:newProjectTemplate (2); break;
+            case cmdSampleBrowser: showSampleBrowser(); break;
+            case cmdShortcuts: showShortcutEditor(); break;
             case cmdClonePattern:   clonePattern(); break;
             case cmdClearPattern:   model.patterns[(size_t) model.currentPattern.load()].clear(); break;
             case cmdClearPlaylist:  for (auto& lane : model.playlist) for (auto& b : lane) b.store (-1); break;
             case cmdPianoRoll:      showPianoRoll(); break;
+            case cmdArranger:
+                if (arrangerWindow == nullptr || ! arrangerWindow->isVisible())
+                    arrangerWindow = std::make_unique<FloatingPanelWindow> ("MiniDAW - Arranger", arranger, nullptr,
+                                                                           juce::Rectangle<int> (80, 60, 1000, 620));
+                arrangerWindow->toFront (true); break;
+            case cmdRecStudio:
+                if (recStudioWindow == nullptr || ! recStudioWindow->isVisible())
+                    recStudioWindow = std::make_unique<FloatingPanelWindow> ("MiniDAW - Recording Studio", recStudio, nullptr,
+                                                                             juce::Rectangle<int> (100, 80, 900, 620));
+                recStudioWindow->toFront (true); break;
+            case cmdAdvancedAutomation: showAdvancedAutomation(); break;
             case cmdPluginRack:     showPluginRack(); break;
             case cmdStudioTools:    showStudioTools(); break;
             case cmdAudioClips:     showAudioClips(); break;
@@ -183,7 +219,7 @@ public:
             case cmdDockAll:        dockAllPanels(); break;
             case cmdAbout:
                 juce::AlertWindow::showMessageBoxAsync (juce::MessageBoxIconType::InfoIcon, "Mini DAW",
-                                                        "MiniDAW Ultimate V3 development build — JUCE-powered Windows DAW.");
+                                                        "MiniDAW Ultimate V5 1.4.0 — JUCE-powered Windows DAW.");
                 break;
             default: break;
         }
@@ -194,6 +230,7 @@ private:
     {
         pollFullProjectHistory();
         if (++autosaveTicks >= 150) { autosaveTicks = 0; writeRecoverySnapshot(); }
+        if (++backupTicks >= 3000) { backupTicks = 0; writeRotatingBackup(); }
     }
 
     juce::File sessionMarkerFile() const
@@ -209,6 +246,7 @@ private:
         if (xml == nullptr) return {};
         engine.pluginHost().appendParameterState (*xml);
         appendExternalAssetReferences (*xml);
+        xml->addChildElement (new juce::XmlElement (engine.midiLearn().toXml()));
         return xml->toString();
     }
 
@@ -223,6 +261,9 @@ private:
             clip->setAttribute ("startBar", info.startBar); clip->setAttribute ("insert", info.destinationInsert);
             clip->setAttribute ("gain", (double) info.gain); clip->setAttribute ("trimStart", (double) info.trimStartSeconds);
             clip->setAttribute ("trimEnd", (double) info.trimEndSeconds); clip->setAttribute ("pan", (double) info.pan);
+            clip->setAttribute ("fadeIn", (double) info.fadeInSeconds); clip->setAttribute ("fadeOut", (double) info.fadeOutSeconds);
+            clip->setAttribute ("pitch", (double) info.pitchSemitones); clip->setAttribute ("speed", (double) info.speed);
+            clip->setAttribute ("loop", info.loop);
         }
         for (int slot = 0; slot < SampleBank::numSlots; ++slot)
         {
@@ -247,7 +288,10 @@ private:
                 engine.setAudioClipSettings (slot, clip->getIntAttribute ("startBar", 0),
                     clip->getIntAttribute ("insert", 1), (float) clip->getDoubleAttribute ("gain", 1.0),
                     (float) clip->getDoubleAttribute ("trimStart", 0.0), (float) clip->getDoubleAttribute ("trimEnd", 0.0),
-                    (float) clip->getDoubleAttribute ("pan", 0.0));
+                    (float) clip->getDoubleAttribute ("pan", 0.0),
+                    (float) clip->getDoubleAttribute ("fadeIn", 0.0), (float) clip->getDoubleAttribute ("fadeOut", 0.0),
+                    (float) clip->getDoubleAttribute ("pitch", 0.0), (float) clip->getDoubleAttribute ("speed", 1.0),
+                    clip->getBoolAttribute ("loop", false));
         }
         for (auto* sample : xml.getChildWithTagNameIterator ("SamplerSample"))
         {
@@ -265,6 +309,7 @@ private:
         auto xml = juce::XmlDocument::parse (state);
         if (xml == nullptr || ! ProjectIO::fromXml (model, *xml)) return;
         engine.pluginHost().restoreParameterState (*xml);
+        if(auto* learn=xml->getChildByName("MidiLearnMap")) engine.midiLearn().fromXml(*learn);
         restoreExternalAssets (*xml);
         lastHistorySnapshot = captureFullState();
         if (advancedWindow != nullptr) advancedWindow->setVisible (false);
@@ -296,6 +341,18 @@ private:
         applyFullState (next);
     }
 
+    juce::File backupDirectory() const
+    { auto d=juce::File::getSpecialLocation(juce::File::userApplicationDataDirectory).getChildFile("MiniDAW").getChildFile("Backups"); d.createDirectory(); return d; }
+
+    void writeRotatingBackup()
+    {
+        auto xml=ProjectIO::toXml(model); if(xml==nullptr)return; engine.pluginHost().appendParameterState(*xml); appendExternalAssetReferences(*xml); xml->addChildElement(new juce::XmlElement (engine.midiLearn().toXml()));
+        auto dir=backupDirectory(); auto target=dir.getChildFile("autosave-"+juce::Time::getCurrentTime().formatted("%Y%m%d-%H%M%S")+".mdaw");
+        if(!target.replaceWithText(xml->toString())) return;
+        juce::Array<juce::File> backups; dir.findChildFiles(backups,juce::File::findFiles,false,"*.mdaw");
+        while(backups.size()>5){ int oldest=0; for(int i=1;i<backups.size();++i) if(backups[i].getLastModificationTime()<backups[oldest].getLastModificationTime()) oldest=i; backups[oldest].deleteFile(); backups.remove(oldest); }
+    }
+
     juce::File recoveryFile() const
     {
         auto dir = juce::File::getSpecialLocation (juce::File::userApplicationDataDirectory).getChildFile ("MiniDAW");
@@ -308,6 +365,7 @@ private:
         auto xml = ProjectIO::toXml (model);
         if (xml == nullptr) return;
         engine.pluginHost().appendParameterState (*xml);
+        xml->addChildElement (new juce::XmlElement (engine.midiLearn().toXml()));
         // Preserve external media references in recovery snapshots just as normal project saves do.
         for (int slot = 0; slot < AudioClipStore::numClips; ++slot)
         {
@@ -318,6 +376,9 @@ private:
             clip->setAttribute ("startBar", info.startBar); clip->setAttribute ("insert", info.destinationInsert);
             clip->setAttribute ("gain", (double) info.gain); clip->setAttribute ("trimStart", (double) info.trimStartSeconds);
             clip->setAttribute ("trimEnd", (double) info.trimEndSeconds); clip->setAttribute ("pan", (double) info.pan);
+            clip->setAttribute ("fadeIn", (double) info.fadeInSeconds); clip->setAttribute ("fadeOut", (double) info.fadeOutSeconds);
+            clip->setAttribute ("pitch", (double) info.pitchSemitones); clip->setAttribute ("speed", (double) info.speed);
+            clip->setAttribute ("loop", info.loop);
         }
         for (int slot = 0; slot < SampleBank::numSlots; ++slot)
         {
@@ -337,16 +398,51 @@ private:
         loadFrom (f);
     }
 
+    juce::File shortcutFile() const
+    { auto d=juce::File::getSpecialLocation(juce::File::userApplicationDataDirectory).getChildFile("MiniDAW"); d.createDirectory(); return d.getChildFile("keyboard-shortcuts.xml"); }
+    void loadKeyboardShortcuts()
+    { auto x=juce::XmlDocument::parse(shortcutFile()); if(x==nullptr)return; undoShortcut=x->getStringAttribute("undo",undoShortcut); redoShortcut=x->getStringAttribute("redo",redoShortcut); saveShortcut=x->getStringAttribute("save",saveShortcut); }
+    bool matchesShortcut(const juce::KeyPress& key,const juce::String& description) const
+    { auto wanted=juce::KeyPress::createFromDescription(description); return wanted.getKeyCode()!=0 && key.getKeyCode()==wanted.getKeyCode() && key.getModifiers()==wanted.getModifiers(); }
+    void showShortcutEditor()
+    {
+        auto* dialog = new juce::AlertWindow("Keyboard shortcuts","Enter JUCE key descriptions (examples: ctrl+z, ctrl+shift+z, ctrl+s).",juce::MessageBoxIconType::NoIcon);
+        dialog->addTextEditor("undo",undoShortcut,"Undo"); dialog->addTextEditor("redo",redoShortcut,"Redo"); dialog->addTextEditor("save",saveShortcut,"Save");
+        dialog->addButton("Save shortcuts",1); dialog->addButton("Cancel",0);
+        auto safe = juce::Component::SafePointer<juce::Component> (this);
+        dialog->enterModalState (true, juce::ModalCallbackFunction::create ([this, safe, dialog] (int result)
+        {
+            if (safe == nullptr || result != 1) return;
+            undoShortcut=dialog->getTextEditorContents("undo").trim(); redoShortcut=dialog->getTextEditorContents("redo").trim(); saveShortcut=dialog->getTextEditorContents("save").trim();
+            juce::XmlElement x("MiniDAWShortcuts"); x.setAttribute("undo",undoShortcut); x.setAttribute("redo",redoShortcut); x.setAttribute("save",saveShortcut); shortcutFile().replaceWithText(x.toString());
+        }), true);
+    }
+
+    void showSampleBrowser()
+    { if (sampleBrowserWindow == nullptr) sampleBrowserWindow = std::make_unique<SampleBrowserWindow> (engine); sampleBrowserWindow->setVisible(true); sampleBrowserWindow->toFront(true); }
+
+    void newProjectTemplate (int type)
+    {
+        model.resetProject (false); engine.clearAudioClips(); engine.clearSampler(); engine.midiLearn().clear();
+        if (type == 0)
+        { model.setBpm(120.0f); auto& p=model.patterns[0]; p.lengthSteps.store(64); for(int i=0;i<16;i+=4)p.drums[0][(size_t)i].store(true); for(int i=4;i<16;i+=4)p.drums[1][(size_t)i].store(true); }
+        else if (type == 1)
+        { model.setBpm(110.0f); model.songMode.store(true); for(int bar=0;bar<8;++bar) model.playlist[0][(size_t)bar].store(bar<4?0:1); for(int i=0;i<16;i+=4)model.patterns[0].drums[0][(size_t)i].store(true); }
+        else
+        { model.setBpm(78.0f); auto& p=model.patterns[0]; p.lengthSteps.store(64); for(int i=0;i<16;i+=8)p.drums[2][(size_t)i].store(true); model.synthWaveform.store(2); }
+        currentFile=juce::File(); lastHistorySnapshot=captureFullState(); undoHistory.clear(); redoHistory.clear();
+    }
+
     void showAdvancedWorkflow()
     {
         if (advancedWindow == nullptr) advancedWindow = std::make_unique<AdvancedWorkflowWindow> (model.advanced, engine);
         advancedWindow->setVisible (true); advancedWindow->toFront (true);
     }
 
-    enum Command { cmdNew = 1, cmdOpen, cmdSave, cmdSaveAs, cmdExportMidi, cmdExit,
+    enum Command { cmdNew = 1, cmdOpen, cmdSave, cmdSaveAs, cmdExportMidi, cmdRenderAudio, cmdExit,
                    cmdClonePattern, cmdClearPattern, cmdClearPlaylist,
                    cmdPianoRoll, cmdPluginRack, cmdStudioTools, cmdAudioClips, cmdSampler, cmdSynthPatch,
-                   cmdAudioSettings, cmdMidiStudio, cmdDetachRack, cmdDetachPlaylist, cmdDetachMixer, cmdDetachRecorder, cmdDockAll, cmdAbout, cmdAdvanced, cmdRecover, cmdUndo, cmdRedo };
+                   cmdAudioSettings, cmdMidiStudio, cmdDetachRack, cmdDetachPlaylist, cmdDetachMixer, cmdDetachRecorder, cmdDockAll, cmdAbout, cmdRecStudio, cmdArranger, cmdAdvanced, cmdRecover, cmdUndo, cmdRedo, cmdAdvancedAutomation, cmdTemplateBeat, cmdTemplateSong, cmdTemplateAmbient, cmdSampleBrowser, cmdShortcuts, cmdExportMaster };
 
     void detachPanel (juce::Component& panel, std::unique_ptr<FloatingPanelWindow>& host,
                       const juce::String& title, juce::Rectangle<int> bounds)
@@ -397,10 +493,24 @@ private:
         pluginRackWindow->setVisible (true); pluginRackWindow->toFront (true);
     }
 
+    void showExportMastering()
+    {
+        if (exportMasteringWindow == nullptr)
+            exportMasteringWindow = std::make_unique<ExportMasteringWindow> (engine, deviceManager);
+        exportMasteringWindow->setVisible (true);
+        exportMasteringWindow->toFront (true);
+    }
+
     void showStudioTools()
     {
         if (studioToolsWindow == nullptr) studioToolsWindow = std::make_unique<StudioToolsWindow> (model);
         studioToolsWindow->setVisible (true); studioToolsWindow->toFront (true);
+    }
+
+    void showAdvancedAutomation()
+    {
+        if (automationEditorWindow == nullptr) automationEditorWindow = std::make_unique<AutomationStudioWindow> (model);
+        automationEditorWindow->open();
     }
 
     void showAudioClips()
@@ -436,6 +546,31 @@ private:
         model.currentPattern.store (dst);
     }
 
+    void renderAudio()
+    {
+        chooser = std::make_unique<juce::FileChooser> ("Render full song",
+            juce::File::getSpecialLocation (juce::File::userDocumentsDirectory).getChildFile ("MiniDAW-Mix.wav"),
+            "*.wav;*.aiff;*.aif;*.flac");
+        juce::Component::SafePointer<MainComponent> safe (this);
+        chooser->launchAsync (juce::FileBrowserComponent::saveMode
+                              | juce::FileBrowserComponent::canSelectFiles
+                              | juce::FileBrowserComponent::warnAboutOverwriting,
+                              [safe] (const juce::FileChooser& fc)
+        {
+            const auto file = fc.getResult();
+            if (safe == nullptr || file == juce::File()) return;
+            // Offline rendering mutates transport/DSP state. Detach the real-time callback
+            // first so the callback cannot concurrently access the engine's buffers/voices.
+            safe->deviceManager.removeAudioCallback (&safe->engine);
+            juce::String report;
+            const bool ok = safe->engine.renderSongToFile (file, report);
+            safe->deviceManager.addAudioCallback (&safe->engine);
+            juce::AlertWindow::showMessageBoxAsync (ok ? juce::MessageBoxIconType::InfoIcon
+                                                       : juce::MessageBoxIconType::WarningIcon,
+                                                     "Offline render", report);
+        });
+    }
+
     void exportMidi()
     {
         chooser = std::make_unique<juce::FileChooser> ("Export MIDI", startDir().getChildFile ("MiniDAW.mid"), "*.mid");
@@ -458,6 +593,7 @@ private:
         model.resetProject (false);
         engine.clearAudioClips();
         engine.clearSampler();
+        engine.midiLearn().clear();
         currentFile = juce::File();
     }
 
@@ -477,6 +613,8 @@ private:
             clip->setAttribute ("trimStart", (double) info.trimStartSeconds);
             clip->setAttribute ("trimEnd", (double) info.trimEndSeconds);
             clip->setAttribute ("pan", (double) info.pan);
+            clip->setAttribute ("fadeIn", (double) info.fadeInSeconds); clip->setAttribute ("fadeOut", (double) info.fadeOutSeconds);
+            clip->setAttribute ("pitch", (double) info.pitchSemitones); clip->setAttribute ("speed", (double) info.speed); clip->setAttribute ("loop", info.loop);
         }
         for (int slot = 0; slot < SampleBank::numSlots; ++slot)
         {
@@ -488,6 +626,7 @@ private:
             sample->setAttribute ("rootNote", info.rootNote);
         }
         engine.pluginHost().appendParameterState (*xml);
+        xml->addChildElement (new juce::XmlElement (engine.midiLearn().toXml()));
         if (f.replaceWithText (xml->toString())) currentFile = f;
         else juce::AlertWindow::showMessageBoxAsync (juce::MessageBoxIconType::WarningIcon, "Save", "Couldn't write that file.");
     }
@@ -499,6 +638,7 @@ private:
         {
             currentFile = f;
             engine.pluginHost().restoreParameterState (*xml);
+            if(auto* learn=xml->getChildByName("MidiLearnMap")) engine.midiLearn().fromXml(*learn);
             undoHistory.clear(); redoHistory.clear();
             engine.clearAudioClips();
             engine.clearSampler();
@@ -514,7 +654,10 @@ private:
                                                  (float) clip->getDoubleAttribute ("gain", 1.0),
                                                  (float) clip->getDoubleAttribute ("trimStart", 0.0),
                                                  (float) clip->getDoubleAttribute ("trimEnd", 0.0),
-                                                 (float) clip->getDoubleAttribute ("pan", 0.0));
+                                                 (float) clip->getDoubleAttribute ("pan", 0.0),
+                    (float) clip->getDoubleAttribute ("fadeIn", 0.0), (float) clip->getDoubleAttribute ("fadeOut", 0.0),
+                    (float) clip->getDoubleAttribute ("pitch", 0.0), (float) clip->getDoubleAttribute ("speed", 1.0),
+                    clip->getBoolAttribute ("loop", false));
             }
             for (auto* sample : xml->getChildWithTagNameIterator ("SamplerSample"))
             {
@@ -571,22 +714,30 @@ private:
     ChannelRack   rack      { model, [this] { showPianoRoll(); } };
     PlaylistView  playlist  { model };
     RecordPanel   recorder  { model, engine };
+    Arranger arranger { model, engine };
+    std::unique_ptr<FloatingPanelWindow> arrangerWindow;
+    RecordingStudio recStudio { engine.studio };
+    std::unique_ptr<FloatingPanelWindow> recStudioWindow;
     MixerPanel    mixer     { model };
 
     std::unique_ptr<FloatingPanelWindow> rackWindow, playlistWindow, mixerWindow, recorderWindow;
     std::unique_ptr<PianoRollWindow> pianoRoll;     // floating, non-modal
     std::unique_ptr<PluginRackWindow> pluginRackWindow;
     std::unique_ptr<StudioToolsWindow> studioToolsWindow;
+    std::unique_ptr<AutomationStudioWindow> automationEditorWindow;
     std::unique_ptr<AudioClipRackWindow> audioClipWindow;
     std::unique_ptr<SamplerRackWindow> samplerWindow;
     std::unique_ptr<SynthSettingsWindow> synthWindow;
     std::unique_ptr<MidiStudioWindow> midiStudioWindow;
     std::unique_ptr<juce::FileChooser> chooser;
     std::unique_ptr<AdvancedWorkflowWindow> advancedWindow;
+    std::unique_ptr<SampleBrowserWindow> sampleBrowserWindow;
+    std::unique_ptr<ExportMasteringWindow> exportMasteringWindow;
     juce::File currentFile;
     juce::String lastHistorySnapshot;
     std::vector<juce::String> undoHistory, redoHistory;
-    int autosaveTicks = 0;
+    int autosaveTicks = 0, backupTicks = 0;
+    juce::String undoShortcut = "ctrl+z", redoShortcut = "ctrl+y", saveShortcut = "ctrl+s";
 
     JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR (MainComponent)
 };

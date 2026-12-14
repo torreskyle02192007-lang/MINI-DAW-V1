@@ -7,25 +7,120 @@ on:
     branches: [ main, master ]
   workflow_dispatch:
 
+# "contents: write" lets the job publish the rolling "latest" release below.
+permissions:
+  contents: write
+
+concurrency:
+  group: windows-build-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  JUCE_VERSION: 8.0.4
+
 jobs:
   build:
     runs-on: windows-latest
+    timeout-minutes: 60
+    defaults:
+      run:
+        shell: pwsh
     steps:
       - name: Checkout
         uses: actions/checkout@v4
 
-      - name: Source feature checks
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.x'
+
+      - name: Source regression checks
         run: python tools/check_source.py
 
-      - name: Configure CMake
-        run: cmake -S . -B build -A x64 -DCMAKE_BUILD_TYPE=Release
+      # JUCE is cloned once and cached, then handed to CMake with
+      # -DMINIDAW_JUCE_SOURCE_DIR (the project supports this natively).
+      - name: Cache JUCE
+        id: juce-cache
+        uses: actions/cache@v4
+        with:
+          path: juce-src
+          key: juce-${{ env.JUCE_VERSION }}-v1
 
-      - name: Build MiniDAW
+      - name: Get JUCE
+        if: steps.juce-cache.outputs.cache-hit != 'true'
+        run: git clone --depth 1 --branch $env:JUCE_VERSION https://github.com/juce-framework/JUCE.git juce-src
+
+      - name: Configure (MSVC x64)
+        run: cmake -S . -B build -A x64 "-DMINIDAW_JUCE_SOURCE_DIR=$env:GITHUB_WORKSPACE/juce-src"
+
+      - name: Build
         run: cmake --build build --config Release --parallel
 
-      - name: Upload Windows application
+      - name: Logic tests
+        run: |
+          $t = Get-ChildItem build -Recurse -Filter MiniDAWTests.exe | Select-Object -First 1
+          if (-not $t) { throw 'MiniDAWTests.exe was not built' }
+          & $t.FullName
+          if ($LASTEXITCODE -ne 0) { throw 'Logic tests failed' }
+
+      - name: Locate the application
+        run: |
+          $exe = Get-ChildItem build -Recurse -Filter *.exe |
+                 Where-Object { $_.FullName -match '[\\/]MiniDAW_artefacts[\\/]Release[\\/]' } |
+                 Select-Object -First 1
+          if (-not $exe) { throw 'MiniDAW executable not found' }
+          "EXE_PATH=$($exe.FullName)" >> $env:GITHUB_ENV
+          Write-Host "Built: $($exe.FullName) ($([math]::Round($exe.Length/1MB,1)) MB)"
+
+      # Starts the real app on the runner and checks it is still alive after a few
+      # seconds. Informational only: a headless runner has no audio hardware.
+      - name: Startup smoke test
+        continue-on-error: true
+        run: |
+          $p = Start-Process -FilePath $env:EXE_PATH -PassThru
+          Start-Sleep -Seconds 10
+          if ($p.HasExited) { throw "App exited early with code $($p.ExitCode)" }
+          Write-Host 'App is still running after 10 s - OK'
+          Stop-Process -Id $p.Id -Force
+
+      - name: Package
+        run: |
+          New-Item -ItemType Directory -Force dist | Out-Null
+          Copy-Item $env:EXE_PATH dist/MiniDAW.exe
+          Copy-Item README.md dist/README.md
+          Copy-Item docs dist/docs -Recurse
+          Compress-Archive -Path dist/* -DestinationPath MiniDAW-Windows-x64.zip -Force
+          Get-Item MiniDAW-Windows-x64.zip | Format-List Name, Length
+
+      - name: Upload build artifact
         uses: actions/upload-artifact@v4
         with:
           name: MiniDAW-Windows-x64
-          path: build/**/Release/*.exe
+          path: MiniDAW-Windows-x64.zip
           if-no-files-found: error
+          retention-days: 30
+
+      # Rolling release: always the newest successful build from main.
+      # Phone/PC download: repo page -> Releases -> "MiniDAW (latest build)".
+      - name: Publish rolling "latest" release
+        if: github.event_name != 'pull_request' && (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/master')
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release view latest *> $null
+          if ($LASTEXITCODE -eq 0) { gh release delete latest --yes --cleanup-tag }
+          $notes = "Automatic Windows x64 build of commit $env:GITHUB_SHA.`n`nUnzip and run MiniDAW.exe. Windows SmartScreen may warn because the app is unsigned: click More info, then Run anyway."
+          gh release create latest MiniDAW-Windows-x64.zip --title "MiniDAW (latest build)" --notes "$notes" --prerelease --target $env:GITHUB_SHA
+          if ($LASTEXITCODE -ne 0) { throw 'Release publish failed' }
+
+      - name: Upload CMake diagnostics on failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: MiniDAW-Windows-build-diagnostics
+          path: |
+            build/CMakeCache.txt
+            build/CMakeFiles/CMakeConfigureLog.yaml
+            build/**/*.log
+          if-no-files-found: ignore
+          retention-days: 7

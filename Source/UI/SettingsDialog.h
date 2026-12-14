@@ -9,7 +9,7 @@ namespace daw
 inline void showAudioSettings (juce::AudioDeviceManager& dm, juce::Component* centreAround)
 {
     auto* selector = new juce::AudioDeviceSelectorComponent (dm,
-                                                             0, 2,     // inputs: for recording
+                                                             0, 8,     // inputs: for recording
                                                              0, 2,     // outputs: up to a stereo pair
                                                              true,     // show MIDI inputs (used from Phase 2)
                                                              false,    // MIDI outputs

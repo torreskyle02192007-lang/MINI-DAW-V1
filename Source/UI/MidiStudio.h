@@ -49,6 +49,13 @@ public:
         addAndMakeVisible (clearButton); clearButton.setButtonText ("Clear destination pattern");
         clearButton.onClick = [this] { clearDestinationPattern(); };
 
+        addAndMakeVisible (learnChannel); learnChannel.addItem("Omni",1); for(int ch=1;ch<=16;++ch)learnChannel.addItem("Ch "+juce::String(ch),ch+1); learnChannel.setSelectedId(1);
+        addAndMakeVisible (learnCC); learnCC.setRange(0,127,1); learnCC.setValue(1); learnCC.setTextBoxStyle(juce::Slider::TextBoxRight,false,42,20);
+        addAndMakeVisible (learnTarget); learnTarget.addItem("Track gain",1); learnTarget.addItem("Mixer insert gain",2); learnTarget.setSelectedId(1);
+        addAndMakeVisible (learnIndex); for(int i=0;i<kNumTracks;++i)learnIndex.addItem("Track "+juce::String(i+1),i+1); learnIndex.setSelectedId(1);
+        learnTarget.onChange=[this]{ learnIndex.clear(); const bool inserts=learnTarget.getSelectedId()==2; const int count=inserts?kNumInserts:kNumTracks; for(int i=0;i<count;++i)learnIndex.addItem((inserts?"Insert ":"Track ")+juce::String(i+1),i+1); learnIndex.setSelectedId(1); };
+        addAndMakeVisible (learnButton); learnButton.setButtonText("Bind MIDI CC"); learnButton.onClick=[this]{ const int ch=learnChannel.getSelectedId()-1; const int type=learnTarget.getSelectedId()-1; const int idx=learnIndex.getSelectedId()-1; const bool ok=engine.midiLearn().bind(0,ch,(int)learnCC.getValue(),type,idx); status.setText(ok?"MIDI Learn binding saved to slot 1. Incoming CC now controls the selected gain.":"Could not create MIDI Learn binding.",juce::dontSendNotification); };
+
         addAndMakeVisible (status);
         status.setText ("Connect Tank-G by USB, then refresh and enable its MIDI input.", juce::dontSendNotification);
         addAndMakeVisible (log);
@@ -80,7 +87,9 @@ public:
         row = r.removeFromTop (30);
         trackLabel.setBounds (row.removeFromLeft (125)); trackBox.setBounds (row.removeFromLeft (125));
         row.removeFromLeft (12); recordButton.setBounds (row.removeFromLeft (170)); row.removeFromLeft (8); clearButton.setBounds (row);
-        r.removeFromTop (8); status.setBounds (r.removeFromTop (24)); r.removeFromTop (4); log.setBounds (r);
+        r.removeFromTop (8);
+        row = r.removeFromTop (30); learnChannel.setBounds(row.removeFromLeft(90)); row.removeFromLeft(5); learnCC.setBounds(row.removeFromLeft(100)); row.removeFromLeft(5); learnTarget.setBounds(row.removeFromLeft(150)); row.removeFromLeft(5); learnIndex.setBounds(row.removeFromLeft(110)); row.removeFromLeft(5); learnButton.setBounds(row);
+        r.removeFromTop (6); status.setBounds (r.removeFromTop (24)); r.removeFromTop (4); log.setBounds (r);
     }
 
 private:
@@ -228,6 +237,9 @@ private:
     juce::ComboBox deviceBox, patternBox, quantizeBox, laneBox, trackBox;
     juce::TextButton refreshButton, enableButton, recordButton, clearButton;
     juce::TextEditor log;
+    juce::ComboBox learnChannel, learnTarget, learnIndex;
+    juce::Slider learnCC;
+    juce::TextButton learnButton;
     juce::StringArray deviceIdentifiers;
     juce::String selectedIdentifier;
     std::vector<CapturedMidiEvent> pendingEvents;

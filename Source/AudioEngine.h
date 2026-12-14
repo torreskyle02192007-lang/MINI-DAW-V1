@@ -1,4 +1,5 @@
 #pragma once
+#include "Recorder.h"
 #include "Common.h"
 #include "SequencerModel.h"
 #include "Voices.h"
@@ -6,6 +7,7 @@
 #include "PluginHost.h"
 #include "AudioClipStore.h"
 #include "SampleBank.h"
+#include "ProAudioFeatures.h"
 #include <cstdint>
 #include <vector>
 
@@ -32,6 +34,16 @@ struct CapturedMidiEvent
     double timeSeconds = 0.0;
 };
 
+struct AudioExportOptions
+{
+    double sampleRate = 44100.0;
+    int bitDepth = 24; // WAV: 16, 24, or 32-bit float
+    bool mono = false;
+    bool selectedPattern = false;
+    bool normalize = false;
+    float normalizeCeilingDb = -1.0f;
+};
+
 class AudioEngine : public juce::AudioIODeviceCallback, public juce::MidiInputCallback
 {
 public:
@@ -50,12 +62,26 @@ public:
 
     /** Message thread only. Writes the current take as a 24-bit mono WAV. Refuses while recording. */
     bool saveTake (const juce::File& file) const;
+    bool renderSongToFile (const juce::File& file, juce::String& error, const AudioExportOptions& options = {});
+    Recorder studio;
+    void armMultiTrackRecording (bool arm) noexcept { multiTrack.arm (arm); }
+    void stopMultiTrackRecording() noexcept { multiTrack.stop(); }
+    bool isMultiTrackRecording() const noexcept { return multiTrack.recording.load(); }
+    bool isMultiTrackArmed() const noexcept { return multiTrack.armed.load(); }
+    bool saveMultiTrackTake (const juce::File& file) const { return multiTrack.save (file); }
+    MidiLearnMap& midiLearn() noexcept { return midiMap; }
     PluginHost& pluginHost() noexcept { return plugins; }
     double getSampleRate() const noexcept { return sampleRate; }
+    void setArrangerOnly (int slot) { clipStore.setArrangerOnly (slot); }
+    double audioSeconds (int slot) { return clipStore.seconds (slot); }
+    std::vector<float> audioPeaks (int slot, int count) { return clipStore.peaks (slot, count); }
     bool loadAudioClip (int slot, const juce::File& file, juce::String& error) { return clipStore.loadClip (slot, file, error); }
     void setAudioClipSettings (int slot, int startBar, int destinationInsert, float gain,
-                               float trimStart = 0.0f, float trimEnd = 0.0f, float pan = 0.0f)
-    { clipStore.setSettings (slot, startBar, destinationInsert, gain, trimStart, trimEnd, pan); }
+                               float trimStart = 0.0f, float trimEnd = 0.0f, float pan = 0.0f,
+                               float fadeIn = 0.0f, float fadeOut = 0.0f,
+                               float pitchSemitones = 0.0f, float speed = 1.0f, bool loop = false)
+    { clipStore.setSettings (slot, startBar, destinationInsert, gain, trimStart, trimEnd, pan,
+                             fadeIn, fadeOut, pitchSemitones, speed, loop); }
     AudioClipInfo getAudioClipInfo (int slot) const { return clipStore.getInfo (slot); }
     bool getAudioWaveform (int slot, std::vector<float>& peaks, int bins = 256) const { return clipStore.getWaveform (slot, peaks, bins); }
     void clearAudioClips() { clipStore.clearAll(); }
@@ -74,6 +100,7 @@ private:
     void triggerStep (int step, int bar, bool song, double samplesPerStep, int sampleOffset, int blockSize) noexcept;
     int  songLength() const noexcept;
     void finishRecording() noexcept;
+    void applyMixerCurves (int insert, float* L, float* R, int n) noexcept;
     void runSlots (int insertIndex, float* L, float* R, int n) noexcept;
 
     SequencerModel& model;
@@ -85,6 +112,9 @@ private:
     int     barIndex         = 0;
     double  samplesUntilStep = 0.0;
     std::int64_t transportSamples = 0;
+    const float* const* deviceInputs = nullptr; int deviceInputCount = 0, deviceInputOffset = 0;
+    float curvePos[kChunk] = {};                    // 0..1 in the bar, -1 when stopped
+    float filterState[kNumTracks][2] = {};
 
     // Recording state
     bool  recordingActive = false;
@@ -107,6 +137,11 @@ private:
     juce::CriticalSection midiCaptureLock;
     int midiCaptureRead = 0, midiCaptureWrite = 0;
     PluginHost plugins;
+    MidiLearnMap midiMap;
+    MultiTrackTakeRecorder multiTrack;
+    TruePeakGuard truePeakGuard;
+    std::array<juce::AudioBuffer<float>, kNumInserts> latencyDelay;
+    std::array<int, kNumInserts> latencyWrite {};
     AudioClipStore clipStore;
     SampleBank sampler;
     juce::AudioBuffer<float> stereoBassOut;

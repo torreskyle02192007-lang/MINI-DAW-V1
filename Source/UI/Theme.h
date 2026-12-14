@@ -21,6 +21,34 @@ inline const juce::Colour trackColours[kNumTracks] = {
     juce::Colour (0xffff5a4f), juce::Colour (0xffffa733),
     juce::Colour (0xff4fd1c5), juce::Colour (0xff7c6cff) };
 
+
+/** Shared workstation look: rounded, high-contrast controls with subtle hover/press transitions. */
+class WorkstationLookAndFeel final : public juce::LookAndFeel_V4
+{
+public:
+    WorkstationLookAndFeel() { setColour (juce::Slider::thumbColourId, accent); }
+    void drawButtonBackground (juce::Graphics& g, juce::Button& b, const juce::Colour&,
+                               bool highlighted, bool down) override
+    {
+        auto r = b.getLocalBounds().toFloat().reduced (1.0f);
+        const float hover = highlighted ? 0.10f : 0.0f;
+        auto c = b.getToggleState() ? accent : panelRaised;
+        c = c.brighter (hover).darker (down ? 0.12f : 0.0f);
+        g.setColour (c);
+        g.fillRoundedRectangle (r, 5.0f);
+        g.setColour (b.getToggleState() ? accent.brighter (0.25f) : border);
+        g.drawRoundedRectangle (r, 5.0f, 1.0f);
+    }
+    void drawButtonText (juce::Graphics& g, juce::TextButton& b, bool, bool) override
+    {
+        g.setColour (b.isEnabled() ? text : textMuted);
+        g.setFont (juce::Font (13.0f, juce::Font::bold));
+        g.drawFittedText (b.getButtonText(), b.getLocalBounds().reduced (5, 1),
+                          juce::Justification::centred, 1);
+    }
+};
+inline WorkstationLookAndFeel workstationLookAndFeel;
+
 inline const juce::Colour patternColours[kNumPatterns] = {
     juce::Colour (0xff5b8def), juce::Colour (0xffe0699a), juce::Colour (0xff5fbf7a), juce::Colour (0xffd9a441),
     juce::Colour (0xff9b7be0), juce::Colour (0xff4fb7c9), juce::Colour (0xffd9694f), juce::Colour (0xff8fa34a),

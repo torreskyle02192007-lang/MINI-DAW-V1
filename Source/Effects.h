@@ -14,6 +14,9 @@ public:
         sampleRate = sr;
         juce::dsp::ProcessSpec spec { sr, (juce::uint32) maxBlock, 2 };
         filter.prepare (spec);
+        for (auto* x : { &split1, &split2, &align }) x->prepare (spec);
+        split1.setCutoffFrequency (200.0f); split2.setCutoffFrequency (2500.0f); align.setCutoffFrequency (2500.0f);
+        align.setType (juce::dsp::LinkwitzRileyFilterType::allpass);
         reverb.prepare (spec);
         delay.setMaximumDelayInSamples ((int) sr);          // up to 1 s
         delay.prepare (spec);
@@ -21,15 +24,18 @@ public:
         lastType = -1;
     }
 
-    void process (float* L, float* R, int n, int type, float p1, float p2, float mix) noexcept
+    void process (float* L, float* R, int n, int type, float p1, float p2, float mix,
+                  float p3 = 0.0f, const float* keyL = nullptr, const float* keyR = nullptr) noexcept
     {
         if (type != lastType)
         {
+            split1.reset(); split2.reset(); align.reset(); bandEnv = {};
             filter.reset(); delay.reset(); reverb.reset();
             eqZ1[0] = eqZ1[1] = eqZ2[0] = eqZ2[1] = 0.0f;
             compressorEnvelope = 0.0f;
             crusherHeldL = crusherHeldR = 0.0f;
             crusherCounter = 0;
+            gateEnvelopeL = gateEnvelopeR = 0.0f; lfoPhase = 0.0;
             lastEqFrequency = lastEqGain = -9999.0f;
             lastType = type;
         }
@@ -75,8 +81,9 @@ public:
         }
         else if (type == kFxPeakingEQ)
         {
-            if (std::abs (p1 - lastEqFrequency) > 0.01f || std::abs (p2 - lastEqGain) > 0.001f)
-                updateEq (p1, p2);
+            const float q = p3 > 0.0f ? p3 : 0.707f;
+            if (q != eqQ || std::abs (p1 - lastEqFrequency) > 0.01f || std::abs (p2 - lastEqGain) > 0.001f)
+                { eqQ = q; updateEq (p1, p2); }
             float* d0 = dry.getWritePointer (0);
             float* d1 = dry.getWritePointer (1);
             juce::FloatVectorOperations::copy (d0, L, n);
@@ -113,7 +120,7 @@ public:
             const float release = std::exp (-1.0f / (0.120f * (float) sampleRate));
             for (int i = 0; i < n; ++i)
             {
-                const float detector = juce::jmax (std::abs (L[i]), std::abs (R[i]));
+                const float detector = juce::jmax (std::abs ((keyL ? keyL : L)[i]), std::abs ((keyR ? keyR : R)[i]));
                 const float coeff = detector > compressorEnvelope ? attack : release;
                 compressorEnvelope = coeff * compressorEnvelope + (1.0f - coeff) * detector;
                 float gain = 1.0f;
@@ -126,6 +133,37 @@ public:
                 }
                 L[i] *= 1.0f + (gain - 1.0f) * mix;
                 R[i] *= 1.0f + (gain - 1.0f) * mix;
+            }
+        }
+        else if (type == kFxMultiband)
+        {
+            // three bands split at 200 Hz and 2.5 kHz. p1 = threshold dB, p2 = ratio, p3 = makeup dB
+            const float attack = std::exp (-1.0f / (0.010f * (float) sampleRate));
+            const float release = std::exp (-1.0f / (0.150f * (float) sampleRate));
+            const float slope = 1.0f / juce::jlimit (1.0f, 20.0f, p2) - 1.0f;
+            const float makeup = juce::Decibels::decibelsToGain (juce::jlimit (0.0f, 18.0f, p3));
+            for (int i = 0; i < n; ++i)
+            {
+                float band[3][2];
+                float* io[2] = { L, R };
+                for (int c = 0; c < 2; ++c)
+                {
+                    float low = 0.0f, rest = 0.0f;
+                    split1.processSample (c, io[c][i], low, rest);
+                    split2.processSample (c, rest, band[1][c], band[2][c]);
+                    band[0][c] = align.processSample (c, low);
+                }
+                float sum[2] = { 0.0f, 0.0f };
+                for (int b = 0; b < 3; ++b)
+                {
+                    const float d = juce::jmax (std::abs (band[b][0]), std::abs (band[b][1]));
+                    auto& env = bandEnv[(size_t) b];
+                    env = d + (d > env ? attack : release) * (env - d);
+                    const float over = juce::Decibels::gainToDecibels (env) - p1;
+                    const float g = makeup * (over > 0.0f ? juce::Decibels::decibelsToGain (over * slope) : 1.0f);
+                    sum[0] += band[b][0] * g; sum[1] += band[b][1] * g;
+                }
+                for (int c = 0; c < 2; ++c) io[c][i] += (sum[c] - io[c][i]) * mix;
             }
         }
         else if (type == kFxStereoWidth)
@@ -156,6 +194,45 @@ public:
                 --crusherCounter;
                 L[i] += (crusherHeldL - L[i]) * mix;
                 R[i] += (crusherHeldR - R[i]) * mix;
+            }
+        }
+        else if (type == kFxNoiseGate)
+        {
+            const float threshold = juce::Decibels::decibelsToGain (juce::jlimit (-80.0f, -6.0f, p1));
+            const float attack = std::exp (-1.0f / (0.002f * (float) sampleRate));
+            const float release = std::exp (-1.0f / (juce::jlimit (10.0f, 1000.0f, p2) * 0.001f * (float) sampleRate));
+            float* dryL = dry.getWritePointer (0); float* dryR = dry.getWritePointer (1);
+            juce::FloatVectorOperations::copy (dryL, L, n); juce::FloatVectorOperations::copy (dryR, R, n);
+            for (int i = 0; i < n; ++i)
+            {
+                const float al = std::abs ((keyL ? keyL : L)[i]), ar = std::abs ((keyR ? keyR : R)[i]);
+                gateEnvelopeL = (al > gateEnvelopeL ? attack : release) * gateEnvelopeL + (1.0f - (al > gateEnvelopeL ? attack : release)) * al;
+                gateEnvelopeR = (ar > gateEnvelopeR ? attack : release) * gateEnvelopeR + (1.0f - (ar > gateEnvelopeR ? attack : release)) * ar;
+                // A smooth knee avoids clicks as the signal crosses the threshold.
+                const float gl = juce::jlimit (0.0f, 1.0f, (gateEnvelopeL - threshold * 0.35f) / juce::jmax (1.0e-5f, threshold * 0.65f));
+                const float gr = juce::jlimit (0.0f, 1.0f, (gateEnvelopeR - threshold * 0.35f) / juce::jmax (1.0e-5f, threshold * 0.65f));
+                L[i] = dryL[i] + (dryL[i] * gl - dryL[i]) * mix;
+                R[i] = dryR[i] + (dryR[i] * gr - dryR[i]) * mix;
+            }
+        }
+        else if (type == kFxChorus || type == kFxFlanger)
+        {
+            const float rate = juce::jlimit (0.03f, 5.0f, p1);
+            const float depthMs = type == kFxChorus ? juce::jlimit (1.0f, 15.0f, p2) : juce::jlimit (0.1f, 3.0f, p2 * 3.0f);
+            const float baseMs = type == kFxChorus ? 22.0f : 4.5f;
+            const float feedback = type == kFxChorus ? 0.12f : juce::jlimit (0.0f, 0.85f, p2);
+            const float depthSamples = depthMs * 0.001f * (float) sampleRate;
+            const float baseSamples = baseMs * 0.001f * (float) sampleRate;
+            for (int i = 0; i < n; ++i)
+            {
+                const float lfoL = std::sin ((float) (juce::MathConstants<double>::twoPi * lfoPhase));
+                const float lfoR = std::sin ((float) (juce::MathConstants<double>::twoPi * lfoPhase + 0.7));
+                const float inL = L[i], inR = R[i];
+                const float dL = delay.popSample (0, juce::jmax (1.0f, baseSamples + depthSamples * (0.5f + 0.5f * lfoL)), true);
+                const float dR = delay.popSample (1, juce::jmax (1.0f, baseSamples + depthSamples * (0.5f + 0.5f * lfoR)), true);
+                delay.pushSample (0, inL + dL * feedback); delay.pushSample (1, inR + dR * feedback);
+                L[i] = inL + (dL - inL) * mix; R[i] = inR + (dR - inR) * mix;
+                lfoPhase += (double) rate / sampleRate; if (lfoPhase >= 1.0) lfoPhase -= 1.0;
             }
         }
         else if (type == kFxReverb)
@@ -196,7 +273,7 @@ private:
         const double A = std::pow (10.0, juce::jlimit (-18.0f, 18.0f, gainDb) / 40.0);
         const double w = juce::MathConstants<double>::twoPi * f / sampleRate;
         const double sn = std::sin (w), cs = std::cos (w);
-        const double q = 0.70710678118;
+        const double q = juce::jlimit (0.1f, 18.0f, eqQ);
         const double alpha = sn / (2.0 * q);
         const double a0 = 1.0 + alpha / A;
         eqB0 = (float) ((1.0 + alpha * A) / a0);
@@ -209,6 +286,9 @@ private:
     }
 
     double sampleRate = 44100.0;
+    juce::dsp::LinkwitzRileyFilter<float> split1, split2, align;
+    std::array<float, 3> bandEnv {};
+    float eqQ = 0.707f;
     int lastType = -1;
     juce::dsp::StateVariableTPTFilter<float> filter;
     juce::dsp::Reverb reverb;
@@ -219,6 +299,8 @@ private:
     float lastEqFrequency = -9999.0f, lastEqGain = -9999.0f;
     float compressorEnvelope = 0.0f;
     float crusherHeldL = 0.0f, crusherHeldR = 0.0f;
+    float gateEnvelopeL = 0.0f, gateEnvelopeR = 0.0f;
+    double lfoPhase = 0.0;
     int crusherCounter = 0;
 };
 } // namespace daw

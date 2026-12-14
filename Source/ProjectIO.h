@@ -32,6 +32,7 @@ inline std::unique_ptr<juce::XmlElement> toXml (const SequencerModel& m)
     {
         auto* e = root->createNewChildElement ("Pattern");
         e->setAttribute ("index", (int) p);
+        e->setAttribute ("lengthSteps", m.patterns[p].lengthSteps.load());
         for (size_t d = 0; d < (size_t) kNumDrums; ++d)
         {
             juce::String bits;
@@ -55,6 +56,7 @@ inline std::unique_ptr<juce::XmlElement> toXml (const SequencerModel& m)
             ne->setAttribute ("pitch", note.pitch.load());
             ne->setAttribute ("length", note.length.load());
             ne->setAttribute ("velocity", note.velocity.load());
+            ne->setAttribute ("modulation", note.modulation.load());
         }
     }
 
@@ -90,12 +92,33 @@ inline std::unique_ptr<juce::XmlElement> toXml (const SequencerModel& m)
         e->setAttribute ("values", values.joinIntoString (","));
     }
 
+    for (int i = 0; i < kCurveLanes; ++i)
+    {
+        const auto& c = m.curves[(size_t) i];
+        auto* e = root->createNewChildElement ("Curve");
+        e->setAttribute ("index", i); e->setAttribute ("enabled", c.enabled ? 1 : 0);
+        e->setAttribute ("type", c.type.load()); e->setAttribute ("target", c.target.load());
+        e->setAttribute ("parameter", c.parameter.load()); e->setAttribute ("points", c.encode());
+    }
+
+    for (size_t lane = 0; lane < m.pluginAutomation.size(); ++lane)
+    {
+        const auto& a = m.pluginAutomation[lane];
+        auto* e = root->createNewChildElement ("PluginAutomation");
+        e->setAttribute ("index", (int) lane); e->setAttribute ("enabled", a.enabled.load());
+        e->setAttribute ("insert", a.insert.load()); e->setAttribute ("parameter", a.parameter.load());
+        juce::StringArray values; for (const auto& v : a.values) values.add (juce::String ((double) v.load(), 6));
+        e->setAttribute ("values", values.joinIntoString (","));
+    }
+
     for (size_t i = 0; i < (size_t) kNumInserts; ++i)
     {
         auto* e = root->createNewChildElement ("Insert");
         e->setAttribute ("index", (int) i);
         e->setAttribute ("gain", (double) m.inserts[i].gain.load());
         e->setAttribute ("mute", m.inserts[i].mute.load() ? 1 : 0);
+        e->setAttribute ("width", (double) m.inserts[i].width.load()); e->setAttribute ("sendAmount", (double) m.inserts[i].sendAmount.load());
+        e->setAttribute ("sidechain", m.inserts[i].sidechain.load()); e->setAttribute ("sendTo", m.inserts[i].sendTo.load());
         for (size_t s = 0; s < (size_t) kSlotsPerInsert; ++s)
         {
             const auto& slot = m.inserts[i].slots[s];
@@ -104,6 +127,7 @@ inline std::unique_ptr<juce::XmlElement> toXml (const SequencerModel& m)
             se->setAttribute ("type", slot.type.load());
             se->setAttribute ("p1", (double) slot.p1.load());
             se->setAttribute ("p2", (double) slot.p2.load());
+            se->setAttribute ("p3", (double) slot.p3.load());
             se->setAttribute ("mix", (double) slot.mix.load());
         }
     }
@@ -124,6 +148,8 @@ inline bool writeMidi (const SequencerModel& model, const juce::File& file)
                 if (model.playlist[(size_t) lane][(size_t) bar].load() >= 0) last = juce::jmax (last, bar);
         bars = juce::jmax (1, last + 1);
     }
+    else
+        bars = juce::jlimit (1, kMaxPatternSteps / kNumSteps, (model.patterns[(size_t) juce::jlimit (0, kNumPatterns - 1, model.currentPattern.load())].lengthSteps.load() + kNumSteps - 1) / kNumSteps);
 
     juce::MidiFile midi;
     midi.setTicksPerQuarterNote (ticksPerQuarter);
@@ -158,15 +184,15 @@ inline bool writeMidi (const SequencerModel& model, const juce::File& file)
                 bool hasPoly = false;
                 for (const auto& note : pattern.polyNotes)
                 {
-                    if (! note.active.load() || note.startStep.load() != step) continue;
+                    if (! note.active.load() || note.startStep.load() != (songMode ? step : bar * kNumSteps + step)) continue;
                     hasPoly = true;
                     const int pitch = juce::jlimit (0, 127, note.pitch.load());
                     const int velocity = juce::jlimit (1, 127, note.velocity.load());
-                    const int length = juce::jlimit (1, kNumSteps, note.length.load());
+                    const int length = juce::jlimit (1, kMaxPatternSteps, note.length.load());
                     bass.addEvent (juce::MidiMessage::noteOn (1, pitch, (juce::uint8) velocity), tick);
                     bass.addEvent (juce::MidiMessage::noteOff (1, pitch), tick + (double) length * ticksPerStep);
                 }
-                if (! hasPoly)
+                if (! hasPoly && (songMode || bar == 0))
                 {
                     const int pitch = pattern.bassNote[(size_t) step].load();
                     if (pitch >= 0)
@@ -215,6 +241,7 @@ inline bool fromXml (SequencerModel& m, const juce::XmlElement& root)
         const int p = e->getIntAttribute ("index", -1);
         if (p < 0 || p >= kNumPatterns) continue;
         auto& pat = m.patterns[(size_t) p];
+        pat.lengthSteps.store (juce::jlimit (kNumSteps, kMaxPatternSteps, e->getIntAttribute ("lengthSteps", kNumSteps)));
 
         for (int d = 0; d < kNumDrums; ++d)
         {
@@ -235,8 +262,9 @@ inline bool fromXml (SequencerModel& m, const juce::XmlElement& root)
                 pat.bassLen[(size_t) s].store (juce::jlimit (1, kNumSteps, lens[s].getIntValue()));
         }
         for (auto* ne : e->getChildWithTagNameIterator ("Note"))
-            pat.addPolyNote (ne->getIntAttribute ("step", 0), ne->getIntAttribute ("pitch", kDefaultBassNote),
+            { const int idx = pat.addPolyNote (ne->getIntAttribute ("step", 0), ne->getIntAttribute ("pitch", kDefaultBassNote),
                              ne->getIntAttribute ("length", 1), ne->getIntAttribute ("velocity", 100));
+              if (idx >= 0) pat.polyNotes[(size_t) idx].modulation.store (juce::jlimit (0, 127, ne->getIntAttribute ("modulation", 0))); }
         pat.migrateLegacyNotes();
     }
 
@@ -277,11 +305,40 @@ inline bool fromXml (SequencerModel& m, const juce::XmlElement& root)
             lane.values[(size_t) i].store ((float) juce::jlimit (0.0, 1.0, values[i].getDoubleValue()));
     }
 
+    for (auto* e : root.getChildWithTagNameIterator ("Curve"))
+    {
+        const int i = e->getIntAttribute ("index", -1);
+        if (i < 0 || i >= kCurveLanes) continue;
+        auto& c = m.curves[(size_t) i];
+        c.type = juce::jlimit (0, (int) curveMixPan, e->getIntAttribute ("type"));
+        c.target = juce::jlimit (0, (c.type <= curveFilter ? kNumTracks : kNumInserts) - 1, e->getIntAttribute ("target"));
+        c.parameter = juce::jmax (0, e->getIntAttribute ("parameter"));
+        c.decode (e->getStringAttribute ("points"));
+        c.enabled = e->getBoolAttribute ("enabled");
+    }
+
+    for (auto* e : root.getChildWithTagNameIterator ("PluginAutomation"))
+    {
+        const int index = e->getIntAttribute ("index", -1);
+        if (! juce::isPositiveAndBelow (index, (int) m.pluginAutomation.size())) continue;
+        auto& a = m.pluginAutomation[(size_t) index];
+        a.enabled.store (e->getBoolAttribute ("enabled", false));
+        a.insert.store (juce::jlimit (0, kNumInserts - 1, e->getIntAttribute ("insert", 1)));
+        a.parameter.store (juce::jmax (0, e->getIntAttribute ("parameter", 0)));
+        const auto values = juce::StringArray::fromTokens (e->getStringAttribute ("values"), ",", "");
+        for (int i = 0; i < kNumSteps && i < values.size(); ++i)
+            a.values[(size_t) i].store ((float) juce::jlimit (0.0, 1.0, values[i].getDoubleValue()));
+    }
+
     for (auto* e : root.getChildWithTagNameIterator ("Insert"))
     {
         const int i = e->getIntAttribute ("index", -1);
         if (i < 0 || i >= kNumInserts) continue;
         auto& ins = m.inserts[(size_t) i];
+        ins.width = (float) juce::jlimit (0.0, 2.0, e->getDoubleAttribute ("width", 1.0));
+        ins.sendAmount = (float) juce::jlimit (0.0, 1.0, e->getDoubleAttribute ("sendAmount", 0.0));
+        ins.sidechain = juce::jlimit (0, kNumInserts - 1, e->getIntAttribute ("sidechain", 0));
+        ins.sendTo = juce::jlimit (0, kNumInserts - 1, e->getIntAttribute ("sendTo", 0));
         ins.gain.store ((float) e->getDoubleAttribute ("gain", 0.8));
         ins.mute.store (e->getBoolAttribute ("mute", false));
 
@@ -292,6 +349,7 @@ inline bool fromXml (SequencerModel& m, const juce::XmlElement& root)
             auto& slot = ins.slots[(size_t) s];
             slot.p1.store  ((float) se->getDoubleAttribute ("p1", 0.0));
             slot.p2.store  ((float) se->getDoubleAttribute ("p2", 0.0));
+            slot.p3.store ((float) se->getDoubleAttribute ("p3", 0.0));
             slot.mix.store ((float) se->getDoubleAttribute ("mix", 1.0));
             slot.type.store (juce::jlimit (0, kNumFxTypes - 1, se->getIntAttribute ("type", 0)));
         }

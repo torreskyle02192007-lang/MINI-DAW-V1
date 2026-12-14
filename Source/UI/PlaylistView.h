@@ -78,6 +78,15 @@ public:
         // Selected arrangement cell outline.
         if (selectedBar >= first && selectedBar < last)
         {
+            const int lo = juce::jmin (selectedBar, rangeEnd), hi = juce::jmax (selectedBar, rangeEnd);
+            for (int b = lo; b <= hi; ++b)
+            {
+                if (b < first || b >= last) continue;
+                const float rx = labelW + (b - firstBar) * cw;
+                const float ry = headerH + selectedLane * lh;
+                g.setColour (theme::accent.withAlpha (0.10f));
+                g.fillRect (juce::Rectangle<float> (rx + 1.0f, ry + 1.0f, cw - 2.0f, lh - 2.0f));
+            }
             const float sx = labelW + (selectedBar - firstBar) * cw;
             const float sy = headerH + selectedLane * lh;
             g.setColour (theme::accent);
@@ -105,7 +114,9 @@ public:
         }
         auto c = cellAt (e.getPosition());
         if (c.x < 0) return;
-        selectedBar = c.x; selectedLane = c.y;
+        if (e.mods.isShiftDown()) rangeEnd = c.x;
+        else { selectedBar = c.x; rangeEnd = c.x; }
+        selectedLane = c.y;
         const int cur = model.currentPattern.load();
         const int existing = model.playlist[(size_t) c.y][(size_t) c.x].load();
         paintValue = (e.mods.isPopupMenu() || existing == cur) ? -1 : cur;
@@ -131,14 +142,29 @@ public:
         // Non-destructive bar-level arrangement editing. The clipboard is local to this view.
         const int code = key.getKeyCode();
         if (key.getModifiers().isCommandDown() && code == 'C')
-        { clipboardPattern = model.playlist[(size_t) selectedLane][(size_t) selectedBar].load(); return true; }
+        {
+            sectionClipboard.clear();
+            const int lo = juce::jmin (selectedBar, rangeEnd), hi = juce::jmax (selectedBar, rangeEnd);
+            for (int b = lo; b <= hi; ++b)
+                sectionClipboard.push_back (model.playlist[(size_t) selectedLane][(size_t) b].load());
+            return true;
+        }
         if (key.getModifiers().isCommandDown() && code == 'V')
-        { model.playlist[(size_t) selectedLane][(size_t) selectedBar].store (clipboardPattern); repaint(); return true; }
+        {
+            for (size_t i = 0; i < sectionClipboard.size() && selectedBar + (int) i < kPlaylistBars; ++i)
+                model.playlist[(size_t) selectedLane][(size_t) (selectedBar + (int) i)].store (sectionClipboard[i]);
+            rangeEnd = juce::jmin (kPlaylistBars - 1, selectedBar + (int) sectionClipboard.size() - 1);
+            repaint(); return true;
+        }
         if (code == 'D')
         {
-            const int next = juce::jmin (kPlaylistBars - 1, selectedBar + 1);
-            model.playlist[(size_t) selectedLane][(size_t) next].store (model.playlist[(size_t) selectedLane][(size_t) selectedBar].load());
-            selectedBar = next; repaint(); return true;
+            const int lo = juce::jmin (selectedBar, rangeEnd), hi = juce::jmax (selectedBar, rangeEnd);
+            const int length = hi - lo + 1;
+            const int dest = juce::jmin (kPlaylistBars - length, hi + 1);
+            std::vector<int> copy;
+            for (int b = lo; b <= hi; ++b) copy.push_back (model.playlist[(size_t) selectedLane][(size_t) b].load());
+            for (int i = 0; i < length; ++i) model.playlist[(size_t) selectedLane][(size_t) (dest + i)].store (copy[(size_t) i]);
+            selectedBar = dest; rangeEnd = dest + length - 1; repaint(); return true;
         }
         if (code == juce::KeyPress::deleteKey || code == juce::KeyPress::backspaceKey)
         { model.playlist[(size_t) selectedLane][(size_t) selectedBar].store (-1); repaint(); return true; }
@@ -171,7 +197,8 @@ private:
     int firstBar = 0;
     bool panning = false;
     int panStartX = 0, panStartBar = 0;
-    int selectedBar = 0, selectedLane = 0, clipboardPattern = -1;
+    int selectedBar = 0, rangeEnd = 0, selectedLane = 0;
+    std::vector<int> sectionClipboard;
 
     int visibleBars() const
     {

@@ -14,7 +14,7 @@ namespace daw
 class PluginHost
 {
 public:
-    static constexpr int numEffectSlots = 8;
+    static constexpr int numEffectSlots = kNumInserts; // one VST3 effect slot for every mixer insert, including Master
 
     PluginHost()
     {
@@ -47,6 +47,73 @@ public:
         report = "VST3 scan complete. " + juce::String (after - before)
                + " new plugin(s), " + juce::String (after) + " available.";
         return after > 0;
+    }
+
+    bool scanVST3Folder (const juce::File& folder, juce::String& report)
+    {
+        if (! folder.exists()) { report = "The dropped VST3 path does not exist."; return false; }
+        const juce::ScopedLock lock (descriptionLock);
+        const int before = knownPlugins.getNumTypes();
+        for (int i = 0; i < formats.getNumFormats(); ++i)
+        {
+            auto* format = formats.getFormat (i);
+            if (format == nullptr || ! format->getName().containsIgnoreCase ("VST3")) continue;
+            juce::FileSearchPath paths;
+            paths.add (folder.hasFileExtension ("vst3") ? folder.getParentDirectory() : (folder.isDirectory() ? folder : folder.getParentDirectory()));
+            auto dataFolder = juce::File::getSpecialLocation (juce::File::userApplicationDataDirectory).getChildFile ("MiniDAW");
+            dataFolder.createDirectory();
+            juce::PluginDirectoryScanner scanner (knownPlugins, *format, paths, true,
+                dataFolder.getChildFile ("deadMansPedal.txt"), true);
+            juce::String name; while (scanner.scanNextFile (false, name)) {}
+        }
+        const int added = knownPlugins.getNumTypes() - before;
+        report = "Dropped VST3 scan: " + juce::String (added) + " new plugin(s).";
+        return added > 0;
+    }
+
+    bool savePreset (int mixerInsert, const juce::File& file) const
+    {
+        const Slot& slot = mixerInsert < 0 ? instrument : effects[(size_t) juce::jlimit (0, numEffectSlots - 1, mixerInsert)];
+        const std::lock_guard<std::mutex> lock (slot.mutex);
+        if (slot.processor == nullptr) return false;
+        juce::XmlElement root ("MiniDAWPluginPreset");
+        root.setAttribute ("plugin", slot.name);
+        juce::MemoryBlock state; slot.processor->getStateInformation (state);
+        if (state.getSize() > 0) root.createNewChildElement ("StateData")->addTextElement (state.toBase64Encoding());
+        auto params = slot.processor->getParameters();
+        for (int i = 0; i < params.size(); ++i)
+        {
+            auto* p = root.createNewChildElement ("Parameter");
+            p->setAttribute ("index", i); p->setAttribute ("value", (double) params.getUnchecked (i)->getValue());
+        }
+        return file.replaceWithText (root.toString());
+    }
+
+    bool loadPreset (int mixerInsert, const juce::File& file, juce::String& error)
+    {
+        auto xml = juce::XmlDocument::parse (file);
+        if (xml == nullptr || ! xml->hasTagName ("MiniDAWPluginPreset")) { error = "Invalid MiniDAW plugin preset."; return false; }
+        Slot& slot = mixerInsert < 0 ? instrument : effects[(size_t) juce::jlimit (0, numEffectSlots - 1, mixerInsert)];
+        const std::lock_guard<std::mutex> lock (slot.mutex);
+        if (slot.processor == nullptr) { error = "Load the matching plugin before applying its preset."; return false; }
+        if (slot.name != xml->getStringAttribute ("plugin")) { error = "This preset belongs to " + xml->getStringAttribute ("plugin") + "."; return false; }
+        if (auto* blob = xml->getChildByName ("StateData"))
+        {
+            juce::MemoryBlock state;
+            if (state.fromBase64Encoding (blob->getAllSubText()))
+                slot.processor->setStateInformation (state.getData(), (int) state.getSize());
+        }
+        else
+        {
+            auto params = slot.processor->getParameters();
+            for (auto* value : xml->getChildWithTagNameIterator ("Parameter"))
+            {
+                const int index = value->getIntAttribute ("index", -1);
+                if (juce::isPositiveAndBelow (index, params.size()))
+                    params.getUnchecked (index)->setValueNotifyingHost ((float) juce::jlimit (0.0, 1.0, value->getDoubleAttribute ("value")));
+            }
+        }
+        return true;
     }
 
     juce::Array<juce::PluginDescription> getDescriptions() const
@@ -132,6 +199,31 @@ public:
         return slot.processor != nullptr ? slot.processor->createEditorIfNeeded() : nullptr;
     }
 
+    int getParameterCount (int mixerInsert) const noexcept
+    {
+        const Slot& slot = mixerInsert < 0 ? instrument : effects[(size_t) juce::jlimit (0, numEffectSlots - 1, mixerInsert)];
+        std::unique_lock<std::mutex> lock (slot.mutex, std::try_to_lock);
+        return lock.owns_lock() && slot.processor != nullptr ? slot.processor->getParameters().size() : 0;
+    }
+
+    bool setParameterValue (int mixerInsert, int parameterIndex, float normalized) noexcept
+    {
+        Slot& slot = mixerInsert < 0 ? instrument : effects[(size_t) juce::jlimit (0, numEffectSlots - 1, mixerInsert)];
+        std::unique_lock<std::mutex> lock (slot.mutex, std::try_to_lock);
+        if (! lock.owns_lock() || slot.processor == nullptr) return false;
+        auto params = slot.processor->getParameters();
+        if (! juce::isPositiveAndBelow (parameterIndex, params.size())) return false;
+        params.getUnchecked (parameterIndex)->setValue (juce::jlimit (0.0f, 1.0f, normalized));
+        return true;
+    }
+
+    int getLatencySamples (int mixerInsert) const noexcept
+    {
+        const Slot& slot = effects[(size_t) juce::jlimit (0, numEffectSlots - 1, mixerInsert)];
+        std::unique_lock<std::mutex> lock (slot.mutex, std::try_to_lock);
+        return lock.owns_lock() && slot.processor != nullptr ? juce::jmax (0, slot.processor->getLatencySamples()) : 0;
+    }
+
     void prepare (double sampleRate, int blockSize)
     {
         for (auto& slot : effects) prepareSlot (slot, sampleRate, blockSize);
@@ -149,7 +241,7 @@ public:
         if (slot.channelCount == 1)
         {
             for (int i = 0; i < samples; ++i) buffer.setSample (0, i, 0.5f * (left[i] + right[i]));
-            slot.processor->processBlock (buffer, slot.midi);
+            try { slot.processor->processBlock (buffer, slot.midi); } catch (...) { slot.enabled = false; return; }
             juce::FloatVectorOperations::copy (left, buffer.getReadPointer (0), samples);
             juce::FloatVectorOperations::copy (right, buffer.getReadPointer (0), samples);
         }
@@ -157,7 +249,7 @@ public:
         {
             juce::FloatVectorOperations::copy (buffer.getWritePointer (0), left, samples);
             juce::FloatVectorOperations::copy (buffer.getWritePointer (1), right, samples);
-            slot.processor->processBlock (buffer, slot.midi);
+            try { slot.processor->processBlock (buffer, slot.midi); } catch (...) { slot.enabled = false; return; }
             juce::FloatVectorOperations::copy (left, buffer.getReadPointer (0), samples);
             juce::FloatVectorOperations::copy (right, buffer.getReadPointer (1), samples);
         }
@@ -170,7 +262,7 @@ public:
         auto& buffer = instrument.scratch;
         if (buffer.getNumSamples() < samples || buffer.getNumChannels() < instrument.channelCount) return;
         buffer.clear();
-        instrument.processor->processBlock (buffer, midi);
+        try { instrument.processor->processBlock (buffer, midi); } catch (...) { instrument.enabled = false; return; }
         juce::FloatVectorOperations::add (left, buffer.getReadPointer (0), samples);
         juce::FloatVectorOperations::add (right, buffer.getReadPointer (instrument.channelCount > 1 ? 1 : 0), samples);
     }
@@ -191,6 +283,17 @@ public:
                 value->setAttribute ("index", p);
                 value->setAttribute ("value", (double) parameters.getUnchecked (p)->getValue());
             }
+
+            // Store the processor's opaque state blob as well as generic parameter values.
+            // This preserves plug-in-specific state such as wavetable selection, envelopes,
+            // modulation matrices and other data not exposed through AudioProcessorParameter.
+            juce::MemoryBlock state;
+            slot.processor->getStateInformation (state);
+            if (state.getSize() > 0)
+            {
+                auto* blob = node->createNewChildElement ("StateData");
+                blob->addTextElement (state.toBase64Encoding());
+            }
         };
         saveSlot (instrument, -1);
         for (int i = 0; i < (int) effects.size(); ++i) saveSlot (effects[(size_t) i], i);
@@ -206,12 +309,23 @@ public:
             if (slot == nullptr) continue;
             const std::lock_guard<std::mutex> lock (slot->mutex);
             if (slot->processor == nullptr || slot->name != node->getStringAttribute ("plugin")) continue;
-            auto parameters = slot->processor->getParameters();
-            for (auto* value : node->getChildWithTagNameIterator ("Parameter"))
+            // Prefer the complete plug-in state when available. Legacy projects only contain
+            // Parameter children, so retain the normalized-parameter fallback for compatibility.
+            if (auto* blob = node->getChildByName ("StateData"))
             {
-                const int p = value->getIntAttribute ("index", -1);
-                if (juce::isPositiveAndBelow (p, parameters.size()))
-                    parameters.getUnchecked (p)->setValueNotifyingHost ((float) juce::jlimit (0.0, 1.0, value->getDoubleAttribute ("value")));
+                juce::MemoryBlock state;
+                if (state.fromBase64Encoding (blob->getAllSubText()))
+                    slot->processor->setStateInformation (state.getData(), (int) state.getSize());
+            }
+            else
+            {
+                auto parameters = slot->processor->getParameters();
+                for (auto* value : node->getChildWithTagNameIterator ("Parameter"))
+                {
+                    const int p = value->getIntAttribute ("index", -1);
+                    if (juce::isPositiveAndBelow (p, parameters.size()))
+                        parameters.getUnchecked (p)->setValueNotifyingHost ((float) juce::jlimit (0.0, 1.0, value->getDoubleAttribute ("value")));
+                }
             }
         }
     }

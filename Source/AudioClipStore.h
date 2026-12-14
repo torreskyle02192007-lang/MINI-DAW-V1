@@ -11,7 +11,8 @@ namespace daw
 class AudioClipStore
 {
 public:
-    static constexpr int numClips = 8;
+    static constexpr int numClips = 256;
+    struct Shape { float gain, pitch, stretch, fadeIn, fadeOut; float env[4]; };
 
     bool loadClip (int slotIndex, const juce::File& file, juce::String& error)
     {
@@ -63,7 +64,9 @@ public:
     }
 
     void setSettings (int slotIndex, int startBar, int destinationInsert, float gain,
-                      float trimStartSeconds = 0.0f, float trimEndSeconds = 0.0f, float pan = 0.0f)
+                      float trimStartSeconds = 0.0f, float trimEndSeconds = 0.0f, float pan = 0.0f,
+                      float fadeInSeconds = 0.0f, float fadeOutSeconds = 0.0f,
+                      float pitchSemitones = 0.0f, float speed = 1.0f, bool loop = false)
     {
         auto& clip = clips[(size_t) juce::jlimit (0, numClips - 1, slotIndex)];
         const std::lock_guard<std::mutex> lock (clip.mutex);
@@ -73,6 +76,11 @@ public:
         clip.trimStartSeconds = juce::jlimit (0.0f, 120.0f, trimStartSeconds);
         clip.trimEndSeconds = juce::jlimit (0.0f, 120.0f, trimEndSeconds);
         clip.pan = juce::jlimit (-1.0f, 1.0f, pan);
+        clip.fadeInSeconds = juce::jlimit (0.0f, 30.0f, fadeInSeconds);
+        clip.fadeOutSeconds = juce::jlimit (0.0f, 30.0f, fadeOutSeconds);
+        clip.pitchSemitones = juce::jlimit (-24.0f, 24.0f, pitchSemitones);
+        clip.speed = juce::jlimit (0.25f, 4.0f, speed);
+        clip.loop = loop;
     }
 
     AudioClipInfo getInfo (int slotIndex) const
@@ -80,7 +88,7 @@ public:
         const auto& clip = clips[(size_t) juce::jlimit (0, numClips - 1, slotIndex)];
         const std::lock_guard<std::mutex> lock (clip.mutex);
         return { clip.fileName, clip.filePath, clip.startBar, clip.destinationInsert, clip.gain, clip.loaded,
-                 clip.trimStartSeconds, clip.trimEndSeconds, clip.pan };
+                 clip.trimStartSeconds, clip.trimEndSeconds, clip.pan, clip.fadeInSeconds, clip.fadeOutSeconds, clip.pitchSemitones, clip.speed, clip.loop };
     }
 
     bool getWaveform (int slotIndex, std::vector<float>& peaks, int bins = 256) const
@@ -105,10 +113,32 @@ public:
         return true;
     }
 
+    void setArrangerOnly (int slot) { auto& c = clips[(size_t) slot]; const std::lock_guard<std::mutex> l (c.mutex); c.arrangerOnly = true; }
+    double seconds (int slot)
+    {
+        if (! juce::isPositiveAndBelow (slot, numClips)) return 0.0;
+        auto& c = clips[(size_t) slot]; const std::lock_guard<std::mutex> l (c.mutex);
+        return c.audio != nullptr ? c.audio->getNumSamples() / c.sampleRate : 0.0;
+    }
+    std::vector<float> peaks (int slot, int count)
+    {
+        std::vector<float> out;
+        if (! juce::isPositiveAndBelow (slot, numClips)) return out;
+        auto& c = clips[(size_t) slot]; const std::lock_guard<std::mutex> l (c.mutex);
+        if (c.audio == nullptr) return out;
+        const int len = c.audio->getNumSamples();
+        for (int i = 0; i < count; ++i)
+        {
+            const int a = (int) ((juce::int64) len * i / count), b = (int) ((juce::int64) len * (i + 1) / count);
+            out.push_back (c.audio->getMagnitude (0, a, juce::jmax (0, b - a)));
+        }
+        return out;
+    }
+
     void mixClipRange (int slotIndex, std::array<juce::AudioBuffer<float>, kNumInserts>& inserts,
                        std::int64_t transportStart, int samples, double samplesPerBeat,
                        double clipStartBeat, double clipLengthBeats, double sourceOffsetBeats,
-                       double outputRate) noexcept
+                       double outputRate, const Shape& shape) noexcept
     {
         if (! juce::isPositiveAndBelow (slotIndex, numClips) || samplesPerBeat <= 0.0) return;
         auto& clip = clips[(size_t) slotIndex];
@@ -132,14 +162,40 @@ public:
         {
             const double absolute = (double) transportStart + (double) i;
             if (absolute < clipStartSamples || absolute >= clipEndSamples) continue;
-            const double sourcePosition = (double) trimStart + sourceOffsetSamples
-                                        + (absolute - clipStartSamples) * rateRatio;
-            const int s0 = (int) sourcePosition;
-            if (s0 < trimStart || s0 >= trimEnd) continue;
-            const int s1 = juce::jmin (trimEnd - 1, s0 + 1);
-            const float frac = (float) (sourcePosition - (double) s0);
-            left[i] += (srcL[s0] + (srcL[s1] - srcL[s0]) * frac) * clip.gain * panLeft;
-            right[i] += (srcR[s0] + (srcR[s1] - srcR[s0]) * frac) * clip.gain * panRight;
+            const double t = absolute - clipStartSamples;
+            const double pitchRatio = std::pow (2.0, shape.pitch / 12.0), stretch = juce::jmax (0.25f, shape.stretch);
+            auto read = [&] (const float* src, double position)
+            {
+                const int s0 = (int) position;
+                if (s0 < trimStart || s0 >= trimEnd) return 0.0f;
+                return src[s0] + (src[juce::jmin (trimEnd - 1, s0 + 1)] - src[s0]) * (float) (position - s0);
+            };
+            float l = 0.0f, r = 0.0f;
+            const double base = (double) trimStart + sourceOffsetSamples;
+            if (stretch == 1.0 && pitchRatio == 1.0) { l = read (srcL, base + t * rateRatio); r = read (srcR, base + t * rateRatio); }
+            else
+            {
+                // two overlapping Hann grains: stretch moves the grain origin, pitch sets the speed inside it
+                constexpr double hop = 1024.0;
+                const double k = std::floor (t / hop);
+                for (int grain = 0; grain < 2; ++grain)
+                {
+                    const double origin = (k - grain) * hop, gt = t - origin;
+                    if (origin < 0.0) continue;
+                    const float w = 0.5f - 0.5f * std::cos (juce::MathConstants<float>::pi * (float) (gt / hop));
+                    const double position = base + (origin / stretch + gt * pitchRatio) * rateRatio;
+                    const float weight = k < 1.0 ? 1.0f : w;
+                    l += read (srcL, position) * weight; r += read (srcR, position) * weight;
+                }
+            }
+            const double beats = t / samplesPerBeat, leftBeats = (clipEndSamples - absolute) / samplesPerBeat;
+            const float x = (float) juce::jlimit (0.0, 2.999, 3.0 * t / (clipEndSamples - clipStartSamples));
+            const int p = (int) x;
+            float level = clip.gain * shape.gain * (shape.env[p] + (shape.env[p + 1] - shape.env[p]) * (x - p));
+            if (beats < shape.fadeIn) level *= (float) beats / shape.fadeIn;
+            if (leftBeats < shape.fadeOut) level *= (float) leftBeats / shape.fadeOut;
+            left[i] += l * level * panLeft;
+            right[i] += r * level * panRight;
         }
     }
 
@@ -153,6 +209,7 @@ public:
             auto& clip = clips[(size_t) clipIndex];
             std::unique_lock<std::mutex> lock (clip.mutex, std::try_to_lock);
             if (! lock.owns_lock() || ! clip.loaded || clip.audio == nullptr) continue;
+            if (clip.arrangerOnly) continue;
             const int dest = juce::jlimit (0, kNumInserts - 1, clip.destinationInsert);
             float* left = inserts[(size_t) dest].getWritePointer (0);
             float* right = inserts[(size_t) dest].getWritePointer (1);
@@ -172,15 +229,26 @@ public:
             {
                 const double outputPosition = (double) transportStart + (double) i - clipStart;
                 if (outputPosition < 0.0) continue;
-                const double sourcePosition = (double) trimStart + outputPosition * rateRatio;
+                const double sourceLength = (double) (trimEnd - trimStart);
+                const double pitchRatio = std::pow (2.0, (double) clip.pitchSemitones / 12.0);
+                const double playbackRatio = rateRatio * pitchRatio * (double) clip.speed;
+                double relativeSource = outputPosition * playbackRatio;
+                if (clip.loop && sourceLength > 1.0) relativeSource = std::fmod (relativeSource, sourceLength);
+                if (relativeSource >= sourceLength) continue;
+                const double sourcePosition = (double) trimStart + relativeSource;
                 const int s0 = (int) sourcePosition;
                 if (s0 < trimStart || s0 >= trimEnd) continue;
                 const int s1 = juce::jmin (trimEnd - 1, s0 + 1);
                 const float frac = (float) (sourcePosition - (double) s0);
                 const float l = srcL[s0] + (srcL[s1] - srcL[s0]) * frac;
                 const float r = srcR[s0] + (srcR[s1] - srcR[s0]) * frac;
-                left[i] += l * clip.gain * panLeft;
-                right[i] += r * clip.gain * panRight;
+                const double elapsedSeconds = outputPosition / juce::jmax (1.0, outputRate);
+                const double remainingSeconds = (sourceLength - relativeSource) / juce::jmax (1.0, clip.sampleRate * pitchRatio * clip.speed);
+                float envelope = 1.0f;
+                if (clip.fadeInSeconds > 0.0f) envelope *= (float) juce::jlimit (0.0, 1.0, elapsedSeconds / clip.fadeInSeconds);
+                if (clip.fadeOutSeconds > 0.0f && ! clip.loop) envelope *= (float) juce::jlimit (0.0, 1.0, remainingSeconds / clip.fadeOutSeconds);
+                left[i] += l * clip.gain * panLeft * envelope;
+                right[i] += r * clip.gain * panRight * envelope;
             }
         }
     }
@@ -195,8 +263,10 @@ private:
         int destinationInsert = 1;
         float gain = 1.0f;
         float trimStartSeconds = 0.0f, trimEndSeconds = 0.0f, pan = 0.0f;
+        float fadeInSeconds = 0.0f, fadeOutSeconds = 0.0f, pitchSemitones = 0.0f, speed = 1.0f;
+        bool loop = false;
         juce::String fileName, filePath;
-        bool loaded = false;
+        bool loaded = false, arrangerOnly = false;
     };
     std::array<Clip, numClips> clips;
 };

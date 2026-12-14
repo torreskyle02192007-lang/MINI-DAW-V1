@@ -5,6 +5,7 @@ namespace daw
 void AudioEngine::audioDeviceAboutToStart (juce::AudioIODevice* device)
 {
     prepare (device->getCurrentSampleRate());
+    studio.prepare (*device);
     latencyComp = juce::jmax (0, device->getInputLatencyInSamples() + device->getOutputLatencyInSamples());
 }
 
@@ -12,6 +13,7 @@ void AudioEngine::handleIncomingMidiMessage (juce::MidiInput*, const juce::MidiM
 {
     // Keep live MIDI-thru independent from the editor's capture queue.
     externalMidiCollector.addMessageToQueue (message);
+    if (message.isController()) midiMap.handleCC (message.getChannel(), message.getControllerNumber(), message.getControllerValue(), model.tracks, model.inserts);
 
     CapturedMidiEvent event;
     event.channel = message.getChannel();
@@ -65,6 +67,8 @@ void AudioEngine::prepare (double sr)
 {
     sampleRate = sr;
     externalMidiCollector.reset (sr);
+    multiTrack.prepare (sr);
+    truePeakGuard.prepare (sr);
     model.sampleRate.store (sr);
 
     kick.prepare (sr); snare.prepare (sr); hat.prepare (sr);
@@ -77,6 +81,8 @@ void AudioEngine::prepare (double sr)
     stereoBassOut.setSize (2, kChunk);
     instrumentMidi.ensureSize (8192);
     for (auto& b : insertBuf) b.setSize (2, kChunk);
+    for (auto& b : latencyDelay) { b.setSize (2, 8192); b.clear(); }
+    latencyWrite.fill (0);
 
     // Pre-allocate the take. A device/sample-rate change that alters the size discards the old take.
     const int cap = (int) (sr * kMaxTakeSeconds);
@@ -148,7 +154,7 @@ void AudioEngine::triggerStep (int step, int bar, bool song, double samplesPerSt
         if (pat < 0 || pat >= kNumPatterns) return;
         const auto& P = model.patterns[(size_t) pat];
         for (size_t d = 0; d < (size_t) kNumDrums; ++d)
-            if (P.drums[d][(size_t) patternStep].load (std::memory_order_relaxed)) hit[d] = true;
+            if (P.drums[d][(size_t) (patternStep % kNumSteps)].load (std::memory_order_relaxed)) hit[d] = true;
 
         for (const auto& note : P.polyNotes)
         {
@@ -163,8 +169,9 @@ void AudioEngine::triggerStep (int step, int bar, bool song, double samplesPerSt
         }
         if (legacyBassNote < 0)
         {
-            const int n = P.bassNote[(size_t) patternStep].load (std::memory_order_relaxed);
-            if (n >= 0) { legacyBassNote = n; legacyBassLen = P.bassLen[(size_t) patternStep].load (std::memory_order_relaxed); }
+            const int legacyStep = patternStep % kNumSteps;
+            const int n = P.bassNote[(size_t) legacyStep].load (std::memory_order_relaxed);
+            if (n >= 0 && patternStep < kNumSteps) { legacyBassNote = n; legacyBassLen = P.bassLen[(size_t) legacyStep].load (std::memory_order_relaxed); }
         }
         if (shown < 0) shown = pat;
     };
@@ -189,8 +196,10 @@ void AudioEngine::triggerStep (int step, int bar, bool song, double samplesPerSt
             if (beat + 1.0e-6 < start || beat >= start + length) continue;
             const int pat = clip.pattern.load();
             const double sourceBeat = beat - start + clip.sourceOffsetBeats.load();
-            const int localStep = juce::jlimit (0, kNumSteps - 1,
-                (int) std::floor (sourceBeat * 4.0 + 1.0e-5) % kNumSteps);
+            int localStep = juce::jlimit (0, kMaxPatternSteps - 1,
+                (int) std::floor (sourceBeat * 4.0 + 1.0e-5));
+            if (clip.loop.load() && juce::isPositiveAndBelow (pat, kNumPatterns))
+                localStep %= juce::jmax (1, model.patterns[(size_t) pat].lengthSteps.load());
             accumulate (pat, localStep);
         }
     }
@@ -246,9 +255,39 @@ void AudioEngine::finishRecording() noexcept
     model.recordArmed.store (false);        // one take per arm, so a second Play never overwrites it
 }
 
+void AudioEngine::applyMixerCurves (int insert, float* L, float* R, int n) noexcept
+{
+    for (auto& c : model.curves)
+    {
+        const int type = c.type.load (std::memory_order_relaxed);
+        if (! c.enabled.load (std::memory_order_relaxed) || type < curveMixVol
+            || c.target.load (std::memory_order_relaxed) != insert) continue;
+        for (int i = 0; i < n; ++i)
+        {
+            if (curvePos[i] < 0.0f) continue;
+            const float v = c.at (curvePos[i]);
+            L[i] *= type == curveMixVol ? v : juce::jmin (1.0f, 2.0f - 2.0f * v);
+            R[i] *= type == curveMixVol ? v : juce::jmin (1.0f, 2.0f * v);
+        }
+    }
+}
+
 void AudioEngine::runSlots (int i, float* L, float* R, int n) noexcept
 {
     auto& ins = model.inserts[(size_t) i];
+    const int automationStep = juce::jlimit (0, kNumSteps - 1, model.currentStep.load (std::memory_order_relaxed));
+    for (auto& lane : model.pluginAutomation)
+        if (lane.enabled.load (std::memory_order_relaxed) && lane.insert.load (std::memory_order_relaxed) == i)
+            plugins.setParameterValue (i, lane.parameter.load (std::memory_order_relaxed), lane.values[(size_t) automationStep].load (std::memory_order_relaxed));
+    if (curvePos[0] >= 0.0f)
+        for (auto& c : model.curves)
+            if (c.enabled.load (std::memory_order_relaxed) && c.type.load (std::memory_order_relaxed) == curvePlugin
+                && c.target.load (std::memory_order_relaxed) == i)
+                plugins.setParameterValue (i, c.parameter.load (std::memory_order_relaxed), c.at (curvePos[0]));
+    const int sc = ins.sidechain.load (std::memory_order_relaxed);
+    const bool keyed = sc > 0 && sc < kNumInserts && sc != i;
+    const float* keyL = keyed ? insertBuf[(size_t) sc].getReadPointer (0) : nullptr;
+    const float* keyR = keyed ? insertBuf[(size_t) sc].getReadPointer (1) : nullptr;
     for (size_t s = 0; s < (size_t) kSlotsPerInsert; ++s)
     {
         auto& slot = ins.slots[s];
@@ -256,7 +295,8 @@ void AudioEngine::runSlots (int i, float* L, float* R, int n) noexcept
                                    slot.type.load (std::memory_order_relaxed),
                                    slot.p1.load   (std::memory_order_relaxed),
                                    slot.p2.load   (std::memory_order_relaxed),
-                                   slot.mix.load  (std::memory_order_relaxed));
+                                   slot.mix.load  (std::memory_order_relaxed),
+                                   slot.p3.load   (std::memory_order_relaxed), keyL, keyR);
     }
 }
 
@@ -266,12 +306,14 @@ void AudioEngine::audioDeviceIOCallbackWithContext (const float* const* inputCha
 {
     juce::ScopedNoDenormals noDenormals;
 
+    multiTrack.capture (inputChannelData, numInputChannels, numSamples);
     const float* in0 = (numInputChannels > 0 && inputChannelData != nullptr) ? inputChannelData[0] : nullptr;
     int done = 0;
 
     while (done < numSamples)
     {
         const int n = juce::jmin (kChunk, numSamples - done);
+        deviceInputs = inputChannelData; deviceInputCount = numInputChannels; deviceInputOffset = done;
         renderChunk (n, in0 != nullptr ? in0 + done : nullptr);
 
         for (int ch = 0; ch < numOutputChannels; ++ch)
@@ -357,6 +399,7 @@ void AudioEngine::renderChunk (int n, const float* in) noexcept
     float* to = takeOut.getWritePointer (0);
     const std::int64_t chunkTransportStart = transportSamples;
     int stepForSample[kChunk] = {};
+    float automationPhaseForSample[kChunk] = {};
     instrumentMidi.clear();
     externalMidiCollector.removeNextBlockOfMessages (instrumentMidi, n);
     for (auto& pending : pendingNoteOffs)
@@ -370,6 +413,8 @@ void AudioEngine::renderChunk (int n, const float* in) noexcept
         else pending.samplesRemaining -= n;
     }
 
+    for (int i = 0; i < n; ++i) curvePos[i] = -1.0f;
+
     // ---- per-sample: sequencer clock + voices + take playback ----------------------
     for (int i = 0; i < n; ++i)
     {
@@ -382,7 +427,7 @@ void AudioEngine::renderChunk (int n, const float* in) noexcept
                 model.currentStep.store (stepIndex, std::memory_order_relaxed);
                 model.currentBar.store (song ? barIndex : -1, std::memory_order_relaxed);
 
-                if (++stepIndex >= kNumSteps)
+                if (++stepIndex >= (song ? kNumSteps : model.patterns[(size_t) juce::jlimit (0, kNumPatterns - 1, model.currentPattern.load())].lengthSteps.load()))
                 {
                     stepIndex = 0;
                     barIndex = song ? (barIndex + 1) % songLength() : 0;
@@ -392,6 +437,10 @@ void AudioEngine::renderChunk (int n, const float* in) noexcept
             samplesUntilStep -= 1.0;
             stepForSample[i] = model.currentStep.load (std::memory_order_relaxed) < 0 ? stepIndex
                                                                                      : model.currentStep.load (std::memory_order_relaxed);
+            automationPhaseForSample[i] = (float) juce::jlimit (0.0, 1.0,
+                1.0 - samplesUntilStep / juce::jmax (1.0, samplesPerStep));
+
+            curvePos[i] = ((float) stepForSample[i] + automationPhaseForSample[i]) / (float) kNumSteps;
 
             if (playTake)
             {
@@ -443,7 +492,9 @@ void AudioEngine::renderChunk (int n, const float* in) noexcept
                 || ! model.advanced.isRuntimeTrackAudible (clip.track.load())) continue;
             clipStore.mixClipRange (clip.sourceSlot.load(), insertBuf, chunkTransportStart, n,
                                     samplesPerBeat, clip.startBeat.load(), clip.lengthBeats.load(),
-                                    clip.sourceOffsetBeats.load(), sampleRate);
+                                    clip.sourceOffsetBeats.load(), sampleRate,
+                                    { clip.gain.load(), clip.pitch.load(), clip.stretch.load(), clip.fadeIn.load(), clip.fadeOut.load(),
+                                      { clip.env[0].load(), clip.env[1].load(), clip.env[2].load(), clip.env[3].load() } });
         }
     }
 
@@ -469,16 +520,40 @@ void AudioEngine::renderChunk (int n, const float* in) noexcept
             float automationGain = 1.0f;
             const int step = juce::jlimit (0, kNumSteps - 1, stepForSample[i]);
             for (auto& lane : model.automation)
-                if (lane.enabled.load (std::memory_order_relaxed)
-                    && lane.targetTrack.load (std::memory_order_relaxed) == (int) t)
-                    automationGain *= lane.values[(size_t) step].load (std::memory_order_relaxed);
+            {
+                if (! lane.enabled.load (std::memory_order_relaxed)
+                    || lane.targetTrack.load (std::memory_order_relaxed) != (int) t) continue;
+                // Sample-accurate interpolation between the 16 legacy control points.
+                // The serialized 16-value lane remains unchanged for old .mdaw projects.
+                const int nextStep = (step + 1) % kNumSteps;
+                const float a = lane.values[(size_t) step].load (std::memory_order_relaxed);
+                const float b = lane.values[(size_t) nextStep].load (std::memory_order_relaxed);
+                automationGain *= a + (b - a) * automationPhaseForSample[i];
+            }
 
             const float trackFader = trackGain[t].getNextValue();
             const float mono = tb[t][i] * trackFader * automationGain;
             const float stereoL = t == 3 ? stereoBassOut.getReadPointer (0)[i] * trackFader * automationGain : 0.0f;
             const float stereoR = t == 3 ? stereoBassOut.getReadPointer (1)[i] * trackFader * automationGain : 0.0f;
-            const float outL = mono + stereoL;
-            const float outR = mono + stereoR;
+            float outL = mono + stereoL;
+            float outR = mono + stereoR;
+            float cutoff = 1.0f;
+            if (curvePos[i] >= 0.0f)
+                for (auto& c : model.curves)
+                {
+                    if (! c.enabled.load (std::memory_order_relaxed) || c.target.load (std::memory_order_relaxed) != (int) t) continue;
+                    const int type = c.type.load (std::memory_order_relaxed);
+                    if (type > curveFilter) continue;
+                    const float v = c.at (curvePos[i]);
+                    if (type == curveVolume) { outL *= v; outR *= v; }
+                    else if (type == curvePan) { outL *= juce::jmin (1.0f, 2.0f - 2.0f * v); outR *= juce::jmin (1.0f, 2.0f * v); }
+                    else cutoff = juce::jmin (cutoff, v);
+                }
+            // one-pole low-pass, 20 Hz .. 20 kHz; fully open is a true bypass
+            const float k = cutoff >= 0.999f ? 1.0f
+                : 1.0f - std::exp (-juce::MathConstants<float>::twoPi * 20.0f * std::pow (1000.0f, cutoff) / (float) sampleRate);
+            outL = filterState[t][0] += k * (outL - filterState[t][0]);
+            outR = filterState[t][1] += k * (outR - filterState[t][1]);
             pk = juce::jmax (pk, std::abs (outL), std::abs (outR));
             L[i] += outL;
             R[i] += outR;
@@ -516,6 +591,7 @@ void AudioEngine::renderChunk (int n, const float* in) noexcept
             }
         }
         model.inputPeak.store (juce::jmax (ipk, model.inputPeak.load (std::memory_order_relaxed) * 0.9f), std::memory_order_relaxed);
+        studio.process (deviceInputs, deviceInputCount, deviceInputOffset, n, playing, chunkTransportStart, latencyComp, L, R);
     }
 
     // ---- bus routing: move selected insert feeds to their destination bus insert ----------
@@ -537,6 +613,8 @@ void AudioEngine::renderChunk (int n, const float* in) noexcept
     }
 
     // ---- inserts 1..11: bus/insert effects -> fader -> Master --------------------------------
+    int maxPluginLatency = 0;
+    for (int i = 1; i < kNumInserts; ++i) maxPluginLatency = juce::jmax (maxPluginLatency, plugins.getLatencySamples (i));
     float* ML = insertBuf[0].getWritePointer (0);
     float* MR = insertBuf[0].getWritePointer (1);
 
@@ -590,26 +668,48 @@ void AudioEngine::renderChunk (int n, const float* in) noexcept
 
         runSlots (ins, L, R, n);
         plugins.processEffect (ins, L, R, n);
+    applyMixerCurves (ins, L, R, n);
+        const int delay = juce::jlimit (0, 8191, maxPluginLatency - plugins.getLatencySamples (ins));
+        if (delay > 0)
+        {
+            auto& db = latencyDelay[(size_t) ins]; int& wp = latencyWrite[(size_t) ins];
+            float* dl = db.getWritePointer (0); float* dr = db.getWritePointer (1);
+            for (int j = 0; j < n; ++j) { const int rp = (wp - delay + 8192) & 8191; const float a = L[j], b = R[j]; L[j] = dl[rp]; R[j] = dr[rp]; dl[wp] = a; dr[wp] = b; wp = (wp + 1) & 8191; }
+        }
 
         insertGain[(size_t) ins].setTargetValue (st.mute.load (std::memory_order_relaxed) ? 0.0f
                                                                                          : st.gain.load (std::memory_order_relaxed));
+        const float width = st.width.load (std::memory_order_relaxed);
+        const int sendTo = st.sendTo.load (std::memory_order_relaxed);
+        const float sendAmount = st.sendAmount.load (std::memory_order_relaxed);
         float pk = 0.0f;
         for (int i = 0; i < n; ++i)
         {
+            const float mid = 0.5f * (L[i] + R[i]), side = 0.5f * (L[i] - R[i]) * width;
+            L[i] = mid + side; R[i] = mid - side;
             const float g = insertGain[(size_t) ins].getNextValue();
             L[i] *= g;  R[i] *= g;
             pk = juce::jmax (pk, std::abs (L[i]), std::abs (R[i]));
             ML[i] += L[i];
             MR[i] += R[i];
+            // returns must sit to the right of the sender, which rules out feedback loops
+            if (sendTo > ins && sendTo < kNumInserts)
+            {
+                insertBuf[(size_t) sendTo].addSample (0, i, L[i] * sendAmount);
+                insertBuf[(size_t) sendTo].addSample (1, i, R[i] * sendAmount);
+            }
         }
+        if (pk >= 1.0f) st.clipped = true;
         st.peak.store (juce::jmax (pk, st.peak.load (std::memory_order_relaxed) * 0.9f), std::memory_order_relaxed);
     }
 
     // ---- Master: effect slots -> fader -> soft clip -----------------------------------------
     runSlots (0, ML, MR, n);
     plugins.processEffect (0, ML, MR, n);
+    applyMixerCurves (0, ML, MR, n);
 
     auto& master = model.inserts[0];
+    if (juce::jmax (insertBuf[0].getMagnitude (0, 0, n), insertBuf[0].getMagnitude (1, 0, n)) * master.gain.load() >= 1.0f) master.clipped = true;
     insertGain[0].setTargetValue (master.mute.load (std::memory_order_relaxed) ? 0.0f
                                                                               : master.gain.load (std::memory_order_relaxed));
     const float threshold = juce::Decibels::decibelsToGain (model.masterThresholdDb.load (std::memory_order_relaxed));
@@ -642,7 +742,103 @@ void AudioEngine::renderChunk (int n, const float* in) noexcept
         MR[i] = juce::jlimit (-ceiling, ceiling, r);
         mpk = juce::jmax (mpk, std::abs (ML[i]), std::abs (MR[i]));
     }
+    truePeakGuard.process (ML, MR, n, model.masterCeilingDb.load (std::memory_order_relaxed));
     master.peak.store (juce::jmax (mpk, master.peak.load (std::memory_order_relaxed) * 0.9f), std::memory_order_relaxed);
+}
+
+bool AudioEngine::renderSongToFile (const juce::File& file, juce::String& error,
+                                    const AudioExportOptions& options)
+{
+    if (model.recording.load() || multiTrack.recording.load())
+    { error = "Stop recording before rendering."; return false; }
+
+    juce::AudioFormatManager formats;
+    formats.registerBasicFormats();
+    auto* format = formats.findFormatForFileExtension (file.getFileExtension());
+    if (format == nullptr || file.hasFileExtension (".mp3"))
+    { error = "Unsupported format. WAV/AIFF are built in; FLAC depends on the JUCE build. MP3 requires an external licensed encoder."; return false; }
+
+    const double oldRate = sampleRate;
+    const bool oldPlaying = model.playing.exchange (false);
+    const bool oldSong = model.songMode.exchange (! options.selectedPattern);
+    const bool oldArm = model.recordArmed.exchange (false);
+    const double targetRate = juce::jlimit (44100.0, 96000.0, options.sampleRate);
+    prepare (targetRate);
+    model.playing.store (true);
+
+    const int bars = options.selectedPattern
+        ? juce::jmax (1, (model.patterns[(size_t) model.currentPattern.load()].lengthSteps.load() + 15) / 16)
+        : songLength();
+    const double seconds = (double) bars * 4.0 * 60.0
+                         / juce::jlimit (30.0, 300.0, (double) model.bpm.load()) + 2.0;
+    const int total = juce::jmax (1, (int) std::ceil (seconds * targetRate));
+    const int channels = options.mono ? 1 : 2;
+    juce::AudioBuffer<float> renderedAudio (channels, total);
+    juce::AudioBuffer<float> block (2, kChunk);
+    int rendered = 0;
+    while (rendered < total)
+    {
+        const int n = juce::jmin (kChunk, total - rendered);
+        renderChunk (n, nullptr);
+        block.copyFrom (0, 0, insertBuf[0], 0, 0, n);
+        block.copyFrom (1, 0, insertBuf[0], 1, 0, n);
+        if (options.mono)
+            for (int i = 0; i < n; ++i)
+                renderedAudio.setSample (0, rendered + i,
+                    0.5f * (block.getSample (0, i) + block.getSample (1, i)));
+        else
+        {
+            renderedAudio.copyFrom (0, rendered, block, 0, 0, n);
+            renderedAudio.copyFrom (1, rendered, block, 1, 0, n);
+        }
+        rendered += n;
+    }
+
+    float peak = 0.0f;
+    for (int c = 0; c < channels; ++c)
+        peak = juce::jmax (peak, renderedAudio.getMagnitude (c, 0, total));
+    if (options.normalize && peak > 1.0e-9f)
+    {
+        const float target = juce::Decibels::decibelsToGain (juce::jlimit (-12.0f, 0.0f, options.normalizeCeilingDb));
+        renderedAudio.applyGain (target / peak);
+        peak = target;
+    }
+
+    model.playing.store (false);
+    renderChunk (1, nullptr);
+    file.deleteFile();
+    std::unique_ptr<juce::FileOutputStream> stream (file.createOutputStream());
+    bool ok = stream != nullptr && stream->openedOk();
+    if (ok)
+    {
+        const int bits = options.bitDepth == 16 ? 16 : (options.bitDepth == 32 ? 32 : 24);
+        std::unique_ptr<juce::AudioFormatWriter> writer (
+            format->createWriterFor (stream.get(), targetRate, (unsigned int) channels,
+                                     bits, {}, 0));
+        if (writer == nullptr) ok = false;
+        else
+        {
+            stream.release();
+            ok = writer->writeFromAudioSampleBuffer (renderedAudio, 0, total);
+            writer.reset();
+        }
+    }
+    prepare (oldRate);
+    model.playing.store (oldPlaying);
+    model.songMode.store (oldSong);
+    model.recordArmed.store (oldArm);
+    if (! ok)
+    {
+        error = "Could not encode this format/bit depth. Check JUCE format support and file permissions.";
+        return false;
+    }
+    error = "Rendered " + juce::String (bars) + " bars • "
+          + juce::String ((int) targetRate) + " Hz • "
+          + juce::String (options.bitDepth == 16 ? 16 : (options.bitDepth == 32 ? 32 : 24)) + "-bit • "
+          + (options.mono ? "Mono" : "Stereo")
+          + (options.normalize ? " • peak-normalized" : "")
+          + " to " + file.getFileName();
+    return true;
 }
 
 bool AudioEngine::saveTake (const juce::File& file) const

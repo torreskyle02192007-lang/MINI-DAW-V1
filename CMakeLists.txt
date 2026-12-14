@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.22)
-project(MiniDAW VERSION 0.8.2 LANGUAGES CXX)
+project(MiniDAW VERSION 1.5.0 LANGUAGES C CXX)
 
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -23,7 +23,8 @@ endif()
 juce_add_gui_app(MiniDAW
     PRODUCT_NAME "Mini DAW"
     COMPANY_NAME "MiniDAW Project"
-    VERSION      0.8.2
+    BUNDLE_ID    "com.minidaw.app"
+    VERSION      1.5.0
     MICROPHONE_PERMISSION_ENABLED TRUE
     MICROPHONE_PERMISSION_TEXT "Mini DAW needs the microphone to record audio.")
 
@@ -38,10 +39,24 @@ target_compile_definitions(MiniDAW PRIVATE
     JUCE_APPLICATION_VERSION_STRING="$<TARGET_PROPERTY:MiniDAW,JUCE_VERSION>")
 
 
+# VST3 hosting: on by default on Windows. Can be forced on elsewhere for compile checks.
 if(WIN32)
+    set(_minidaw_vst3_default ON)
+else()
+    set(_minidaw_vst3_default OFF)
+endif()
+option(MINIDAW_ENABLE_VST3 "Enable VST3 plug-in hosting" ${_minidaw_vst3_default})
+if(MINIDAW_ENABLE_VST3)
     target_compile_definitions(MiniDAW PRIVATE JUCE_PLUGINHOST_VST3=1)
 else()
     target_compile_definitions(MiniDAW PRIVATE JUCE_PLUGINHOST_VST3=0)
+endif()
+
+if(MSVC)
+    # Static CRT: the .exe runs on a clean Windows PC without the VC++ redistributable.
+    set_property(TARGET MiniDAW PROPERTY MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
+    # 8 MB main-thread stack (Windows default is 1 MB).
+    target_link_options(MiniDAW PRIVATE /STACK:8388608)
 endif()
 
 target_link_libraries(MiniDAW
@@ -70,4 +85,23 @@ if(WIN32 AND DEFINED ENV{ASIO_SDK_DIR})
         $ENV{ASIO_SDK_DIR}/common
         $ENV{ASIO_SDK_DIR}/host
         $ENV{ASIO_SDK_DIR}/host/pc)
+endif()
+
+# --- Headless logic tests (run in CI) --------------------------------------
+option(MINIDAW_BUILD_TESTS "Build the MiniDAWTests logic tests" ON)
+if(MINIDAW_BUILD_TESTS)
+    juce_add_console_app(MiniDAWTests PRODUCT_NAME "MiniDAWTests" BUNDLE_ID "com.minidaw.tests")
+    target_sources(MiniDAWTests PRIVATE tests/Tests.cpp)
+    target_compile_definitions(MiniDAWTests PRIVATE JUCE_WEB_BROWSER=0 JUCE_USE_CURL=0 JUCE_PLUGINHOST_VST3=0)
+    if(MSVC)
+        set_property(TARGET MiniDAWTests PROPERTY MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
+    endif()
+    target_link_libraries(MiniDAWTests
+        PRIVATE
+            juce::juce_core juce::juce_events juce::juce_graphics juce::juce_data_structures
+            juce::juce_audio_basics juce::juce_audio_formats juce::juce_audio_devices
+            juce::juce_audio_processors juce::juce_audio_utils juce::juce_dsp juce::juce_gui_basics
+        PUBLIC
+            juce::juce_recommended_config_flags
+            juce::juce_recommended_warning_flags)
 endif()

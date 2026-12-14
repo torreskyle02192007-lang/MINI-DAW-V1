@@ -63,6 +63,9 @@ public:
 
         clearBtn.onClick = [this] { if (! model.recording.load()) model.clearTake.store (true); };
         saveBtn.onClick  = [this] { saveTake(); };
+        multiArmBtn.setClickingTogglesState (true);
+        multiArmBtn.onClick = [this] { if (multiArmBtn.getToggleState()) engine.armMultiTrackRecording (true); else engine.stopMultiTrackRecording(); };
+        multiSaveBtn.onClick = [this] { saveMultiTrackTake(); };
 
         gain.setSliderStyle (juce::Slider::LinearHorizontal);
         gain.setTextBoxStyle (juce::Slider::NoTextBox, false, 0, 0);
@@ -87,6 +90,7 @@ public:
                                     (juce::Component*) &clearBtn,(juce::Component*) &saveBtn,
                                     (juce::Component*) &gain,    (juce::Component*) &trim,
                                     (juce::Component*) &status,  (juce::Component*) &inMeter,
+                                    (juce::Component*) &multiArmBtn, (juce::Component*) &multiSaveBtn,
                                     (juce::Component*) &wave })
             addAndMakeVisible (c);
 
@@ -98,7 +102,7 @@ public:
     void resized() override
     {
         auto r = getLocalBounds().reduced (8, 4);
-        auto left = r.removeFromLeft (292);
+        auto left = r.removeFromLeft (390);
 
         auto top = left.removeFromTop (28);
         name.setBounds     (top.removeFromLeft (50));
@@ -107,6 +111,8 @@ public:
         muteBtn.setBounds  (top.removeFromLeft (28)); top.removeFromLeft (4);
         clearBtn.setBounds (top.removeFromLeft (44)); top.removeFromLeft (4);
         saveBtn.setBounds  (top.removeFromLeft (44));
+        top.removeFromLeft (4); multiArmBtn.setBounds (top.removeFromLeft (52));
+        top.removeFromLeft (4); multiSaveBtn.setBounds (top.removeFromLeft (58));
 
         left.removeFromTop (4);
         gain.setBounds   (left.removeFromTop (22));  left.removeFromTop (3);
@@ -119,9 +125,27 @@ public:
     }
 
 private:
+    void saveMultiTrackTake()
+    {
+        chooser = std::make_unique<juce::FileChooser> ("Save multitrack input take",
+            juce::File::getSpecialLocation (juce::File::userDocumentsDirectory).getChildFile ("MiniDAW-Multitrack.wav"), "*.wav");
+        juce::Component::SafePointer<RecordPanel> safe (this);
+        chooser->launchAsync (juce::FileBrowserComponent::saveMode
+                              | juce::FileBrowserComponent::canSelectFiles
+                              | juce::FileBrowserComponent::warnAboutOverwriting,
+                              [safe] (const juce::FileChooser& fc)
+        {
+            if (safe == nullptr || fc.getResult() == juce::File()) return;
+            if (! safe->engine.saveMultiTrackTake (fc.getResult()))
+                juce::AlertWindow::showMessageBoxAsync (juce::MessageBoxIconType::WarningIcon,
+                    "Multitrack recording", "No completed multichannel take is available. Stop recording before saving.");
+        });
+    }
+
     void timerCallback() override
     {
         armBtn.setToggleState (model.recordArmed.load(), juce::dontSendNotification);   // engine auto-disarms
+        multiArmBtn.setToggleState (engine.isMultiTrackRecording() || engine.isMultiTrackArmed(), juce::dontSendNotification);
         inMeter.tick();
         wave.repaint();
 
@@ -158,7 +182,8 @@ private:
     AudioEngine&    engine;
 
     juce::Label name { {}, "Audio" }, status;
-    juce::TextButton armBtn { "Rec" }, monBtn { "Mon" }, muteBtn { "M" }, clearBtn { "Clear" }, saveBtn { "Save" };
+    juce::TextButton armBtn { "Rec" }, monBtn { "Mon" }, muteBtn { "M" }, clearBtn { "Clear" }, saveBtn { "Save" },
+                    multiArmBtn { "Multi" }, multiSaveBtn { "Save MT" };
     juce::Slider gain, trim;
     LevelMeter inMeter;
     WaveformView wave;

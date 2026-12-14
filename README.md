@@ -1,3 +1,7 @@
+> **Build for Windows from a phone:** see [`docs/WINDOWS_AND_TERMUX.md`](docs/WINDOWS_AND_TERMUX.md).
+> Push with Termux, GitHub Actions compiles `MiniDAW.exe`, and the newest build is published under
+> **Releases → MiniDAW (latest build)**.
+
 # MiniDAW Ultimate — Windows source project (Android port planned)
 
 MiniDAW is a C++17 / JUCE desktop DAW prototype. This development milestone extends the supplied project while preserving the original channel rack, step sequencer, playlist, mixer, audio recording panel, and project workflow.
@@ -152,3 +156,74 @@ This increment preserves the existing project schema and USB MIDI callback path.
 
 ## V3.0.8 advanced editor and recovery
 See `docs/ADVANCED_EDITOR_0.8.0.md` for expandable arrangement/clip editing, full MIDI pitch range, chord tools, mixer bus/sidechain metadata, scoped undo/redo, autosave/recovery, compatibility notes and Windows test steps.
+
+
+## 0.9.0 plug-in persistence increment
+
+The 0.9.0 source increment expands VST3 effect hosting to all 12 mixer inserts (including Master) and persists each loaded plug-in's complete opaque state blob in `.mdaw` project data and undo snapshots. Legacy projects retain parameter-only restore compatibility. See `docs/V0_9_0_PLUGIN_STATE.md`. This is a targeted reliability increment, not a claim of full FL Studio parity; full-song offline rendering, arbitrary plugin automation, advanced time-stretch, plug-in sandboxing and hardware validation remain separate work.
+
+
+## MiniDAW 1.0.0 upgrade
+
+See [docs/V1_0_0_UPGRADE.md](docs/V1_0_0_UPGRADE.md) for the implemented noise gate, chorus and flanger insert effects, compatibility notes and validation scope.
+
+
+## MiniDAW 1.1.0 — Advanced automation editor
+
+- Added a dedicated Advanced Automation Editor from **View → Advanced Automation Editor**.
+- Eight selectable automation lanes can be assigned to Kick, Snare, Hi-Hat, or Bass track gain and enabled independently.
+- Edit the 16 control points by dragging or drawing; right-click a point to reset it to 100%.
+- Added flat, zero, ramp up/down, invert, smooth, and lane copy/paste operations.
+- Track-gain automation is now interpolated sample-by-sample between adjacent points for smooth transitions.
+- The editor writes the existing 16-value automation lane and leaves the `.mdaw` project schema unchanged; old projects retain their existing automation values.
+
+This is a track-gain automation editor, not yet a universal automation system for every mixer/plugin parameter.
+
+
+## MiniDAW 1.2.0 — Expanded MIDI piano roll
+
+- Long-form MIDI pattern timelines up to 65,536 sixteenth-note steps (4,096 bars), with a 64-step scrollable editor viewport. This is a large bounded capacity rather than mathematically unbounded storage.
+- Polyphonic note pool increased from 128 to 2,048 events per pattern.
+- Full MIDI pitch range (0–127), click-to-draw, Shift-drag paint, drag-to-move, edge-resize, selection, and right-click deletion.
+- Velocity lane plus a per-note modulation-value lane, with XML persistence. Modulation values are editor data and are not yet routed to arbitrary plugin parameters or MIDI CC playback.
+- Keyboard tools: S toggles C-major scale highlighting, C/M/D/A create chord tones, R generates a short arpeggiated note sequence, Q quantizes note starts, V switches the lower lane, and [ / ] change grid division.
+- Pattern length and modulation data are stored as additional XML attributes; older `.mdaw` projects continue to load with the original 16-step defaults.
+- PAT playback loops over the selected pattern length; MIDI export includes the extended note timeline. Drum step rows remain 16-step loops.
+
+The Windows compiler build still needs confirmation in the JUCE-enabled GitHub Actions environment. Source regression checks are not a substitute for an MSVC build.
+
+
+## 1.3.0 source update
+
+See `docs/V1_3_0_ARRANGEMENT_MIXER_UPGRADE.md` for the new 32-slot audio clip workflow, fades, pitch/speed/loop controls, playlist section copy/paste, and the implementation limits that remain.
+
+
+## MiniDAW Ultimate V5 1.4.0 — workflow and library update
+
+- Full-project undo/redo snapshots include sequencer/project XML, advanced arrangement state, VST3 opaque state, external audio/sample references, and MIDI Learn mappings. Global shortcuts are editable from **Options → Customize keyboard shortcuts** (Undo, Redo, Save). History is bounded to 128 project snapshots; it is snapshot-based rather than a semantic command journal.
+- Recovery snapshots are written every 15 seconds. Rotating project backups are written every five minutes under the MiniDAW application-data `Backups` folder, retaining the five newest backup files. The unclean-session marker continues to trigger a recovery prompt on next launch.
+- Three built-in starter templates are available from **File → New from template**: Beat sketch, Song arrangement, and Ambient.
+- The VST3 rack accepts dropped `.vst3` bundles/folders to scan them, then lets you choose the plugin and destination insert. Plugin state presets can be saved to and loaded from `.mdpreset` files for an already-loaded matching plugin.
+- **View → Searchable Sound Library** indexes audio files under Music, `Documents/Samples`, and Downloads. Search filters the indexed names; double-click loads the selected audio into the next free sampler slot. Rescan after adding new files.
+- MIDI Studio now exposes a MIDI CC Learn binding (channel/omni, CC number, target type and target index). The first binding slot is project-persisted. Existing MIDI capture and CC automation remain available.
+- The Channel Rack, Playlist, Mixer and Recorder can be detached; piano roll, plugin rack/editor, automation, sampler, audio clip and MIDI studio windows already use independent windows.
+
+**Validation boundary:** `tools/check_source.py` passes the repository's source-scope checks. This environment does not contain the pinned JUCE checkout or a Windows/MSVC toolchain, so no native compile, runtime interaction, plugin compatibility or crash-recovery integration test was performed. VST3 drag-and-drop scans a plugin location; after scanning, choose the plugin and press Load.
+
+
+## V1.5.0 — Export foundation
+
+The Professional Export window adds offline full-song and selected-pattern rendering,
+44.1/48/96 kHz output, mono/stereo output, WAV bit-depth selection (16/24/32),
+and optional peak normalization to a configurable dBFS ceiling. Offline rendering
+uses the engine's existing master processing and true-peak guard.
+
+Format support is determined by the JUCE format modules linked into the build.
+WAV/AIFF are available through JUCE's basic formats; FLAC requires the matching
+JUCE FLAC encoder support in the selected JUCE build. MP3 is not enabled because
+this source does not bundle a licensed MP3 encoder.
+
+This release is an export foundation, not the complete requested mastering suite:
+mixer stem batch export, LUFS integrated/short-term metering, a dedicated
+true-peak readout/limiter control, and a live spectrum analyzer are not implemented
+in this version. The built-in master true-peak guard remains part of the signal path.

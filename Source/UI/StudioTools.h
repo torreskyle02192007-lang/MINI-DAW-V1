@@ -21,7 +21,7 @@ public:
     void closeButtonPressed() override { setVisible (false); }
 };
 
-class PluginRackComponent final : public juce::Component
+class PluginRackComponent final : public juce::Component, public juce::FileDragAndDropTarget
 {
 public:
     explicit PluginRackComponent (AudioEngine& e) : engine (e)
@@ -34,6 +34,10 @@ public:
         addAndMakeVisible (load); load.setButtonText ("Load selected plugin");
         addAndMakeVisible (editor); editor.setButtonText ("Open plugin editor");
         addAndMakeVisible (status);
+        addAndMakeVisible (savePreset); savePreset.setButtonText ("Save preset…");
+        addAndMakeVisible (loadPreset); loadPreset.setButtonText ("Load preset…");
+        savePreset.onClick = [this] { choosePresetFile (true); };
+        loadPreset.onClick = [this] { choosePresetFile (false); };
         for (int i = 0; i < kNumInserts; ++i)
             insertBox.addItem (i == 0 ? "Master insert" : "Mixer insert " + juce::String (i), i + 1);
         insertBox.setSelectedId (2);
@@ -42,7 +46,7 @@ public:
         editor.onClick = [this] { openEditor(); };
         pluginsBox.onChange = [this] { updateStatus(); };
         refreshDescriptions();
-        setSize (680, 250);
+        setSize (680, 320);
     }
 
     void paint (juce::Graphics& g) override { g.fillAll (theme::panel); }
@@ -62,10 +66,36 @@ public:
         buttons.removeFromLeft (8);
         editor.setBounds (buttons.removeFromLeft (190));
         r.removeFromTop (8);
+        auto presetRow = r.removeFromBottom (30); savePreset.setBounds (presetRow.removeFromLeft (150)); presetRow.removeFromLeft (8); loadPreset.setBounds (presetRow.removeFromLeft (150));
         status.setBounds (r);
     }
 
+    bool isInterestedInFileDrag (const juce::StringArray& files) override
+    { for (auto path : files) if (path.endsWithIgnoreCase (".vst3") || juce::File(path).isDirectory()) return true; return false; }
+    void filesDropped (const juce::StringArray& files, int, int) override
+    { if (files.isEmpty()) return; juce::String report; engine.pluginHost().scanVST3Folder (juce::File(files[0]), report); refreshDescriptions(); status.setText (report, juce::dontSendNotification); }
+
 private:
+    void choosePresetFile (bool saving)
+    {
+        const int insert = insertBox.getSelectedId() - 1;
+        const auto name = engine.pluginHost().getLoadedName (insert);
+        if (name.isEmpty()) { status.setText ("Load a plugin in the selected insert first.", juce::dontSendNotification); return; }
+        auto chooser = std::make_shared<juce::FileChooser> (saving ? "Save plugin preset" : "Load plugin preset",
+            juce::File::getSpecialLocation (juce::File::userDocumentsDirectory).getChildFile (name + ".mdpreset"), "*.mdpreset");
+        auto safe = juce::Component::SafePointer<PluginRackComponent> (this);
+        chooser->launchAsync (saving ? (juce::FileBrowserComponent::saveMode | juce::FileBrowserComponent::canSelectFiles | juce::FileBrowserComponent::warnAboutOverwriting)
+                                     : (juce::FileBrowserComponent::openMode | juce::FileBrowserComponent::canSelectFiles),
+            [safe, chooser, saving, insert] (const juce::FileChooser& fc)
+            {
+                if (safe == nullptr || fc.getResult() == juce::File()) return;
+                juce::String error;
+                const bool ok = saving ? safe->engine.pluginHost().savePreset (insert, fc.getResult().withFileExtension ("mdpreset"))
+                                       : safe->engine.pluginHost().loadPreset (insert, fc.getResult(), error);
+                safe->status.setText (ok ? (saving ? "Preset saved." : "Preset loaded.") : (error.isNotEmpty() ? error : "Preset operation failed."), juce::dontSendNotification);
+            });
+    }
+
     void scanPlugins()
     {
         status.setText ("Scanning standard VST3 locations...", juce::dontSendNotification);
@@ -125,7 +155,7 @@ private:
 
     AudioEngine& engine;
     juce::Label title, status;
-    juce::TextButton scan, load, editor;
+    juce::TextButton scan, load, editor, savePreset, loadPreset;
     juce::ComboBox pluginsBox, insertBox;
     juce::Array<juce::PluginDescription> descriptions;
     std::unique_ptr<PluginEditorWindow> editorWindow;
@@ -141,10 +171,61 @@ public:
         setUsingNativeTitleBar (true);
         setContentOwned (new PluginRackComponent (e), true);
         setResizable (true, true);
-        centreWithSize (700, 290);
+        centreWithSize (700, 350);
         setVisible (true);
     }
     void closeButtonPressed() override { setVisible (false); }
+};
+
+class SampleBrowserComponent final : public juce::Component, private juce::ListBoxModel
+{
+public:
+    explicit SampleBrowserComponent (AudioEngine& e) : engine (e), list ("Sound library", this)
+    {
+        addAndMakeVisible (search); search.setTextToShowWhenEmpty ("Search samples and sound files…", juce::Colours::grey);
+        addAndMakeVisible (refresh); refresh.setButtonText ("Rescan folders");
+        addAndMakeVisible (list); addAndMakeVisible (status);
+        search.onTextChange = [this] { applyFilter(); };
+        refresh.onClick = [this] { scan(); };
+        list.setRowHeight (25);
+        scan(); setSize (680, 480);
+    }
+    void paint (juce::Graphics& g) override { g.fillAll (theme::panel); }
+    void resized() override
+    { auto r=getLocalBounds().reduced(12); auto top=r.removeFromTop(32); search.setBounds(top.removeFromLeft(430)); top.removeFromLeft(8); refresh.setBounds(top); r.removeFromTop(8); status.setBounds(r.removeFromBottom(24)); list.setBounds(r); }
+private:
+    int getNumRows() override { return filtered.size(); }
+    void listBoxItemDoubleClicked (int row, const juce::MouseEvent&) override { list.selectRow (row); loadSelected(); }
+    void paintListBoxItem (int row, juce::Graphics& g, int w, int h, bool selected) override
+    { if (! juce::isPositiveAndBelow(row, filtered.size())) return; if(selected)g.fillAll(theme::accent.withAlpha(0.22f)); g.setColour(theme::text); g.drawText(filtered[row].getFileName(),8,0,w-16,h,juce::Justification::centredLeft); }
+    void scan()
+    {
+        files.clear();
+        auto addFolder = [this](const juce::File& folder)
+        { if (!folder.isDirectory()) return; juce::Array<juce::File> found; folder.findChildFiles(found, juce::File::findFiles, true, "*.wav;*.aif;*.aiff;*.flac;*.mp3;*.ogg"); for (auto& f:found) if(files.size()<12000) files.add(f); };
+        auto docs=juce::File::getSpecialLocation(juce::File::userMusicDirectory); addFolder(docs);
+        addFolder(juce::File::getSpecialLocation(juce::File::userDocumentsDirectory).getChildFile("Samples"));
+        addFolder(juce::File::getSpecialLocation(juce::File::userHomeDirectory).getChildFile("Downloads"));
+        applyFilter(); status.setText(juce::String(files.size())+" audio files indexed. Double-click a file to load it into the next sampler slot.",juce::dontSendNotification);
+    }
+    void applyFilter()
+    { filtered.clear(); auto q=search.getText().trim(); for(auto& f:files) if(q.isEmpty()||f.getFileName().containsIgnoreCase(q))filtered.add(f); list.updateContent(); list.deselectAllRows(); }
+    void loadSelected()
+    {
+        const int row=list.getSelectedRow(); if(!juce::isPositiveAndBelow(row,filtered.size()))return;
+        int slot=-1; for(int i=0;i<SampleBank::numSlots;++i)if(!engine.getSamplerInfo(i).loaded){slot=i;break;}
+        if(slot<0){status.setText("Sampler slots are full. Clear a sampler slot first.",juce::dontSendNotification);return;}
+        juce::String error; if(engine.loadSamplerSample(slot,filtered[row],error)){engine.setSamplerRootNote(slot,36);status.setText("Loaded: "+filtered[row].getFileName(),juce::dontSendNotification);}else status.setText(error,juce::dontSendNotification);
+    }
+    AudioEngine& engine; juce::TextEditor search; juce::TextButton refresh; juce::ListBox list; juce::Label status; juce::Array<juce::File> files,filtered;
+};
+
+class SampleBrowserWindow final : public juce::DocumentWindow
+{
+public:
+    explicit SampleBrowserWindow(AudioEngine& e):juce::DocumentWindow("MiniDAW — Searchable Sound Library",theme::background,juce::DocumentWindow::allButtons)
+    {setUsingNativeTitleBar(true);setContentOwned(new SampleBrowserComponent(e),true);setResizable(true,true);centreWithSize(720,520);setVisible(true);}
+    void closeButtonPressed() override {setVisible(false);}
 };
 
 class AutomationCanvas final : public juce::Component
@@ -359,18 +440,32 @@ public:
             row.gain.setSliderStyle (juce::Slider::LinearHorizontal); row.gain.setTextBoxStyle (juce::Slider::TextBoxRight, false, 42, 20);
             addAndMakeVisible (row.pan); row.pan.setTooltip ("Clip pan"); row.pan.setRange (-1.0, 1.0, 0.01); row.pan.setValue (0.0);
             row.pan.setSliderStyle (juce::Slider::LinearHorizontal); row.pan.setTextBoxStyle (juce::Slider::TextBoxRight, false, 42, 20);
+            addAndMakeVisible (row.fadeIn); row.fadeIn.setTooltip ("Fade in (seconds)"); row.fadeIn.setRange (0.0, 10.0, 0.01);
+            row.fadeIn.setSliderStyle (juce::Slider::LinearHorizontal); row.fadeIn.setTextBoxStyle (juce::Slider::TextBoxRight, false, 42, 20);
+            addAndMakeVisible (row.fadeOut); row.fadeOut.setTooltip ("Fade out (seconds)"); row.fadeOut.setRange (0.0, 10.0, 0.01);
+            row.fadeOut.setSliderStyle (juce::Slider::LinearHorizontal); row.fadeOut.setTextBoxStyle (juce::Slider::TextBoxRight, false, 42, 20);
+            addAndMakeVisible (row.pitch); row.pitch.setTooltip ("Pitch shift (semitones)"); row.pitch.setRange (-24.0, 24.0, 1.0);
+            row.pitch.setSliderStyle (juce::Slider::LinearHorizontal); row.pitch.setTextBoxStyle (juce::Slider::TextBoxRight, false, 42, 20);
+            addAndMakeVisible (row.speed); row.speed.setTooltip ("Playback speed (changes pitch)"); row.speed.setRange (0.25, 4.0, 0.01); row.speed.setValue (1.0);
+            row.speed.setSliderStyle (juce::Slider::LinearHorizontal); row.speed.setTextBoxStyle (juce::Slider::TextBoxRight, false, 42, 20);
+            addAndMakeVisible (row.loop); row.loop.setButtonText ("Loop");
             row.load.onClick = [this, i] { chooseFile (i); };
             auto update = [this, i]
             {
                 const auto& r = rows[(size_t) i];
                 engine.setAudioClipSettings (i, (int) r.start.getValue(), r.dest.getSelectedId() - 1,
                                              (float) r.gain.getValue(), (float) r.trimStart.getValue(),
-                                             (float) r.trimEnd.getValue(), (float) r.pan.getValue());
+                                             (float) r.trimEnd.getValue(), (float) r.pan.getValue(),
+                                             (float) r.fadeIn.getValue(), (float) r.fadeOut.getValue(),
+                                             (float) r.pitch.getValue(), (float) r.speed.getValue(),
+                                             r.loop.getToggleState());
             };
             row.start.onValueChange = update; row.trimStart.onValueChange = update; row.trimEnd.onValueChange = update;
             row.dest.onChange = update; row.gain.onValueChange = update; row.pan.onValueChange = update;
+            row.fadeIn.onValueChange = update; row.fadeOut.onValueChange = update;
+            row.pitch.onValueChange = update; row.speed.onValueChange = update; row.loop.onClick = update;
         }
-        startTimerHz (2); setSize (850, 390);
+        startTimerHz (2); setSize (1220, 1320);
     }
 
     void paint (juce::Graphics& g) override { g.fillAll (theme::panel); }
@@ -387,13 +482,18 @@ public:
             row.trimEnd.setBounds (line.removeFromLeft (82)); line.removeFromLeft (6);
             row.dest.setBounds (line.removeFromLeft (100)); line.removeFromLeft (6);
             row.gain.setBounds (line.removeFromLeft (78)); line.removeFromLeft (6);
-            row.pan.setBounds (line);
+            row.pan.setBounds (line.removeFromLeft (72)); line.removeFromLeft (5);
+            row.fadeIn.setBounds (line.removeFromLeft (78)); line.removeFromLeft (5);
+            row.fadeOut.setBounds (line.removeFromLeft (78)); line.removeFromLeft (5);
+            row.pitch.setBounds (line.removeFromLeft (78)); line.removeFromLeft (5);
+            row.speed.setBounds (line.removeFromLeft (78)); line.removeFromLeft (5);
+            row.loop.setBounds (line.removeFromLeft (52));
             r.removeFromTop (4);
         }
     }
 
 private:
-    struct Row { juce::TextButton load; juce::Label name; juce::Slider start, trimStart, trimEnd, gain, pan; juce::ComboBox dest; };
+    struct Row { juce::TextButton load; juce::Label name; juce::Slider start, trimStart, trimEnd, gain, pan, fadeIn, fadeOut, pitch, speed; juce::ToggleButton loop; juce::ComboBox dest; };
     void chooseFile (int slot)
     {
         chooser = std::make_unique<juce::FileChooser> ("Choose audio clip", juce::File::getSpecialLocation (juce::File::userMusicDirectory),
@@ -422,6 +522,11 @@ private:
             row.dest.setSelectedId (info.destinationInsert + 1, juce::dontSendNotification);
             row.gain.setValue (info.gain, juce::dontSendNotification);
             row.pan.setValue (info.pan, juce::dontSendNotification);
+            row.fadeIn.setValue (info.fadeInSeconds, juce::dontSendNotification);
+            row.fadeOut.setValue (info.fadeOutSeconds, juce::dontSendNotification);
+            row.pitch.setValue (info.pitchSemitones, juce::dontSendNotification);
+            row.speed.setValue (info.speed, juce::dontSendNotification);
+            row.loop.setToggleState (info.loop, juce::dontSendNotification);
         }
     }
     void timerCallback() override { refresh(); }
@@ -439,7 +544,7 @@ public:
                                juce::DocumentWindow::closeButton | juce::DocumentWindow::minimiseButton)
     {
         setUsingNativeTitleBar (true); setContentOwned (new AudioClipRackComponent (e), true);
-        setResizable (true, true); centreWithSize (1000, 420); setVisible (true);
+        setResizable (true, true); centreWithSize (1240, 900); setVisible (true);
     }
     void closeButtonPressed() override { setVisible (false); }
 };
@@ -606,6 +711,88 @@ public:
     {
         setUsingNativeTitleBar (true); setContentOwned (new SamplerRackComponent (e), true);
         setResizable (true, true); centreWithSize (740, 420); setVisible (true);
+    }
+    void closeButtonPressed() override { setVisible (false); }
+};
+
+
+class ExportMasteringWindow final : public juce::DocumentWindow
+{
+    class Panel final : public juce::Component
+    {
+    public:
+        Panel (AudioEngine& e, juce::AudioDeviceManager& dm) : engine (e), deviceManager (dm)
+        {
+            addAndMakeVisible (scope); scope.addItem ("Full song", 1); scope.addItem ("Selected pattern", 2); scope.setSelectedId (1);
+            addAndMakeVisible (format); format.addItem ("WAV", 1); format.addItem ("FLAC", 2); format.addItem ("MP3 (external encoder required)", 3); format.setSelectedId (1);
+            addAndMakeVisible (rate); rate.addItem ("44.1 kHz", 1); rate.addItem ("48 kHz", 2); rate.addItem ("96 kHz", 3); rate.setSelectedId (1);
+            addAndMakeVisible (depth); depth.addItem ("16-bit", 1); depth.addItem ("24-bit", 2); depth.addItem ("32-bit float (WAV)", 3); depth.setSelectedId (2);
+            addAndMakeVisible (channels); channels.addItem ("Stereo", 1); channels.addItem ("Mono", 2); channels.setSelectedId (1);
+            addAndMakeVisible (normalize); normalize.setButtonText ("Peak normalize");
+            addAndMakeVisible (ceiling); ceiling.setRange (-12.0, 0.0, 0.1); ceiling.setValue (-1.0); ceiling.setTextValueSuffix (" dBFS ceiling");
+            addAndMakeVisible (exportButton); exportButton.setButtonText ("Export full song…");
+            addAndMakeVisible (status); status.setText ("LUFS / true-peak / spectrum analysis are not yet connected to the export signal path.", juce::dontSendNotification);
+            exportButton.onClick = [this] { beginExport(); };
+            setSize (460, 330);
+        }
+        void paint (juce::Graphics& g) override { g.fillAll (theme::panel); }
+        void resized() override
+        {
+            auto r = getLocalBounds().reduced (14);
+            scope.setBounds (r.removeFromTop (28)); r.removeFromTop (6);
+            format.setBounds (r.removeFromTop (28)); r.removeFromTop (6);
+            rate.setBounds (r.removeFromTop (28)); r.removeFromTop (6);
+            depth.setBounds (r.removeFromTop (28)); r.removeFromTop (6);
+            channels.setBounds (r.removeFromTop (28)); r.removeFromTop (6);
+            auto row = r.removeFromTop (28); normalize.setBounds (row.removeFromLeft (160)); ceiling.setBounds (row);
+            r.removeFromTop (8); exportButton.setBounds (r.removeFromTop (32));
+            r.removeFromTop (6); status.setBounds (r);
+        }
+    private:
+        void beginExport()
+        {
+            const juce::String ext = format.getSelectedId() == 2 ? "*.flac" : (format.getSelectedId() == 3 ? "*.mp3" : "*.wav");
+            if (format.getSelectedId() == 3)
+            { status.setText ("MP3 export unavailable: add a licensed LAME/MP3 encoder to the build.", juce::dontSendNotification); return; }
+            const auto suggested = juce::File::getSpecialLocation (juce::File::userDocumentsDirectory)
+                                      .getChildFile ("MiniDAW-Master.wav");
+            auto chooser = std::make_shared<juce::FileChooser> ("Export mastered mix", suggested.withFileExtension (ext.substring (1)), ext);
+            auto safe = juce::Component::SafePointer<Panel> (this);
+            chooser->launchAsync (juce::FileBrowserComponent::saveMode | juce::FileBrowserComponent::canSelectFiles
+                                  | juce::FileBrowserComponent::warnAboutOverwriting,
+                [safe, chooser] (const juce::FileChooser& fc)
+                {
+                    if (safe == nullptr || fc.getResult() == juce::File()) return;
+                    AudioExportOptions opts;
+                    opts.sampleRate = safe->rate.getSelectedId() == 1 ? 44100.0 : (safe->rate.getSelectedId() == 2 ? 48000.0 : 96000.0);
+                    opts.bitDepth = safe->depth.getSelectedId() == 1 ? 16 : (safe->depth.getSelectedId() == 3 ? 32 : 24);
+                    opts.mono = safe->channels.getSelectedId() == 2;
+                    opts.selectedPattern = safe->scope.getSelectedId() == 2;
+                    opts.normalize = safe->normalize.getToggleState();
+                    opts.normalizeCeilingDb = (float) safe->ceiling.getValue();
+                    safe->deviceManager.removeAudioCallback (&safe->engine);
+                    juce::String report;
+                    const bool ok = safe->engine.renderSongToFile (fc.getResult(), report, opts);
+                    safe->deviceManager.addAudioCallback (&safe->engine);
+                    safe->status.setText (report, juce::dontSendNotification);
+                    juce::AlertWindow::showMessageBoxAsync (ok ? juce::MessageBoxIconType::InfoIcon : juce::MessageBoxIconType::WarningIcon,
+                                                            "Export", report);
+                });
+        }
+        AudioEngine& engine; juce::AudioDeviceManager& deviceManager;
+        juce::ComboBox scope, format, rate, depth, channels;
+        juce::ToggleButton normalize;
+        juce::Slider ceiling;
+        juce::TextButton exportButton;
+        juce::Label status;
+    };
+public:
+    ExportMasteringWindow (AudioEngine& e, juce::AudioDeviceManager& dm)
+        : juce::DocumentWindow ("MiniDAW — Professional Export & Mastering", theme::background,
+                                juce::DocumentWindow::closeButton | juce::DocumentWindow::minimiseButton)
+    {
+        setUsingNativeTitleBar (true); setContentOwned (new Panel (e, dm), true);
+        setResizable (true, true); centreWithSize (480, 370); setVisible (true);
     }
     void closeButtonPressed() override { setVisible (false); }
 };

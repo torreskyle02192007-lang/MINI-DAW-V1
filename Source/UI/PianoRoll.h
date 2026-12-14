@@ -20,8 +20,9 @@ public:
     {
         g.fillAll (theme::panel);
         constexpr int rows = kBassHigh - kBassLow + 1;
+        constexpr int visibleSteps = 64;
         const auto gb = gridBounds();
-        const float cw = gb.getWidth() / (float) kNumSteps;
+        const float cw = gb.getWidth() / (float) visibleSteps;
         const float rh = gb.getHeight() / (float) rows;
         const auto& P = pat();
 
@@ -49,7 +50,7 @@ public:
             }
         }
 
-        for (int step = 0; step <= kNumSteps; ++step)
+        for (int step = 0; step <= visibleSteps; ++step)
         {
             g.setColour (juce::Colours::white.withAlpha (step % 4 == 0 ? 0.18f : 0.06f));
             g.drawVerticalLine ((int) (gb.getX() + (float) step * cw), gb.getY(), gb.getBottom());
@@ -57,7 +58,7 @@ public:
 
         g.setColour (juce::Colour (0xff9aa0ac)); g.setFont (11.0f);
         g.drawText ("Pattern " + juce::String (model.currentPattern.load() + 1)
-                    + " — click add · drag move/resize · right-click delete · S scale · C triad",
+                    + " — Click/drag · Shift-paint · right-click delete · S scale · C major · M minor · R arp · Q quantize | view " + juce::String (viewStartStep),
                     6, 0, getWidth() - 12, headerH, juce::Justification::centredLeft);
 
         for (int i = 0; i < kMaxPolyNotes; ++i)
@@ -66,8 +67,10 @@ public:
             if (! note.active.load()) continue;
             const int pitch = note.pitch.load();
             if (pitch < kBassLow || pitch > kBassHigh) continue;
-            const int step = juce::jlimit (0, kNumSteps - 1, note.startStep.load());
-            const int len = juce::jlimit (1, kNumSteps - step, note.length.load());
+            const int absoluteStep = note.startStep.load();
+            if (absoluteStep + note.length.load() <= viewStartStep || absoluteStep >= viewStartStep + visibleSteps) continue;
+            const int step = absoluteStep - viewStartStep;
+            const int len = juce::jmin (note.length.load(), viewStartStep + visibleSteps - absoluteStep);
             const float velocity = (float) note.velocity.load() / 127.0f;
             auto nr = juce::Rectangle<float> (gb.getX() + (float) step * cw + 1.0f,
                                               gb.getY() + (float) (kBassHigh - pitch) * rh + 1.0f,
@@ -83,9 +86,9 @@ public:
         auto vb = velocityBounds();
         g.setColour (juce::Colour (0xff171a20)); g.fillRect (vb);
         g.setColour (juce::Colours::white.withAlpha (0.35f)); g.setFont (10.0f);
-        g.drawText ("Velocity — click/drag bars to edit", 4, (int) vb.getY() + 2, keyW - 8, 16,
+        g.drawText (modulationLane ? "Modulation — click/drag bars to edit" : "Velocity — click/drag bars to edit", 4, (int) vb.getY() + 2, keyW - 8, 16,
                     juce::Justification::centredLeft);
-        for (int step = 0; step <= kNumSteps; ++step)
+        for (int step = 0; step <= visibleSteps; ++step)
         {
             const float x = gb.getX() + (float) step * cw;
             g.setColour (juce::Colours::white.withAlpha (step % 4 == 0 ? 0.18f : 0.06f));
@@ -95,12 +98,14 @@ public:
         {
             const auto& note = P.polyNotes[(size_t) i];
             if (! note.active.load()) continue;
-            const int step = juce::jlimit (0, kNumSteps - 1, note.startStep.load());
+            const int absoluteStep = note.startStep.load();
+            const int step = absoluteStep - viewStartStep;
+            if (step < 0 || step >= visibleSteps) continue;
             int rank = 0, count = 0;
             for (int j = 0; j < kMaxPolyNotes; ++j)
             {
                 const auto& other = P.polyNotes[(size_t) j];
-                if (other.active.load() && other.startStep.load() == step)
+                if (other.active.load() && other.startStep.load() == absoluteStep)
                 {
                     if (j < i) ++rank;
                     ++count;
@@ -110,7 +115,7 @@ public:
             const float groupWidth = cw * 0.78f;
             const float barWidth = groupWidth / (float) count;
             const float x = gb.getX() + (float) step * cw + cw * 0.11f + (float) rank * barWidth;
-            const float value = (float) note.velocity.load() / 127.0f;
+            const float value = (float) (modulationLane ? note.modulation.load() : note.velocity.load()) / 127.0f;
             const float h = value * (vb.getHeight() - 20.0f);
             auto bar = juce::Rectangle<float> (x, vb.getBottom() - 4.0f - h, juce::jmax (2.0f, barWidth - 2.0f), h);
             g.setColour (i == activeNoteIndex ? juce::Colours::white : theme::trackColours[kNumDrums]);
@@ -121,7 +126,7 @@ public:
         if (cur >= 0 && model.playing.load())
         {
             g.setColour (juce::Colours::white.withAlpha (0.14f));
-            g.fillRect (juce::Rectangle<float> (gb.getX() + (float) cur * cw, gb.getY(), cw, gb.getHeight()));
+            g.fillRect (juce::Rectangle<float> (gb.getX() + (float) (cur - viewStartStep) * cw, gb.getY(), cw, gb.getHeight()));
         }
     }
 
@@ -148,14 +153,16 @@ public:
             activeNoteIndex = found;
             auto& note = P.polyNotes[(size_t) found];
             const int start = note.startStep.load(), len = note.length.load();
-            const float right = gridBounds().getX() + (float) (start + len) * cellW();
+            const float right = gridBounds().getX() + (float) (start + len - viewStartStep) * cellW();
             mode = (e.position.x >= right - 8.0f) ? Mode::resize : Mode::move;
             grabOffset = step - start;
         }
         else
         {
             activeNoteIndex = P.addPolyNote (step, pitch, 1, 100);
-            mode = Mode::resize;
+            P.lengthSteps.store (juce::jmax (P.lengthSteps.load(), step + 1));
+            mode = e.mods.isShiftDown() ? Mode::paint : Mode::resize;
+            lastPaintStep = step;
         }
         repaint();
     }
@@ -165,14 +172,22 @@ public:
         if (mode == Mode::none || activeNoteIndex < 0) return;
         if (mode == Mode::velocity) { setVelocityAt (e.position.y); repaint(); return; }
         if (! gridBounds().contains (e.position)) return;
-        auto& note = pat().polyNotes[(size_t) activeNoteIndex];
         const int step = stepAtX (e.position.x), pitch = pitchAtY (e.position.y);
+        if (mode == Mode::paint) {
+            if (step != lastPaintStep) { const int created = pat().addPolyNote (step, pitch, 1, 100); if (created >= 0) { activeNoteIndex = created; lastPaintStep = step; } }
+            pat().lengthSteps.store (juce::jmax (pat().lengthSteps.load(), step + 1)); repaint(); return;
+        }
+        auto& note = pat().polyNotes[(size_t) activeNoteIndex];
         const int start = note.startStep.load();
         if (mode == Mode::resize)
-            note.length.store (juce::jlimit (1, kNumSteps - start, step - start + 1));
+        {
+            note.length.store (juce::jlimit (1, kMaxPatternSteps - start, step - start + 1));
+            pat().lengthSteps.store (juce::jmax (pat().lengthSteps.load(), start + note.length.load()));
+        }
         else
         {
-            note.startStep.store (juce::jlimit (0, kNumSteps - 1, step - grabOffset));
+            note.startStep.store (juce::jlimit (0, kMaxPatternSteps - 1, step - grabOffset));
+            pat().lengthSteps.store (juce::jmax (pat().lengthSteps.load(), note.startStep.load() + note.length.load()));
             note.pitch.store (pitch);
         }
         model.lastBassPitch.store (pitch);
@@ -180,11 +195,15 @@ public:
     }
 
     void mouseUp (const juce::MouseEvent&) override { mode = Mode::none; }
+    void mouseWheelMove (const juce::MouseEvent&, const juce::MouseWheelDetails& wheel) override { viewStartStep = juce::jlimit (0, kMaxPatternSteps - visibleSteps, viewStartStep + (wheel.deltaY < 0 ? 16 : -16)); repaint(); }
 
     bool keyPressed (const juce::KeyPress& key) override
     {
         const int code = key.getKeyCode();
         if (code == 'S') { scaleHighlight = ! scaleHighlight; repaint(); return true; }
+        if (code == 'V') { modulationLane = ! modulationLane; repaint(); return true; }
+        if (code == 'Q') { const int q = juce::jmax (1, 16 / juce::jlimit (1, 16, model.advanced.gridDivision)); for (auto& n : pat().polyNotes) if (n.active.load()) n.startStep.store ((n.startStep.load() / q) * q); repaint(); return true; }
+        if (code == 'R' && activeNoteIndex >= 0) { const auto& root = pat().polyNotes[(size_t) activeNoteIndex]; const int pitch = root.pitch.load(), start = root.startStep.load(), len = root.length.load(), vel = root.velocity.load(); for (int i=1;i<4;++i) pat().addPolyNote (start + i * juce::jmax (1, len), juce::jlimit (0,127,pitch + (i%2 ? 12 : 7)), len, vel); repaint(); return true; }
         if (code == '[' || code == ']')
         {
             const int current = model.advanced.gridDivision;
@@ -218,21 +237,21 @@ public:
     }
 
 private:
-    enum class Mode { none, move, resize, velocity };
-    static constexpr int keyW = 56, headerH = 22, velocityH = 88;
+    enum class Mode { none, move, resize, velocity, paint };
+    static constexpr int keyW = 56, headerH = 22, velocityH = 88, visibleSteps = 64;
     Pattern& pat() { return model.patterns[(size_t) model.currentPattern.load()]; }
     const Pattern& pat() const { return model.patterns[(size_t) model.currentPattern.load()]; }
     juce::Rectangle<float> gridBounds() const
     { return getLocalBounds().toFloat().withTrimmedLeft ((float) keyW).withTrimmedTop ((float) headerH).withTrimmedBottom ((float) velocityH); }
     juce::Rectangle<float> velocityBounds() const
     { return { (float) keyW, (float) (getHeight() - velocityH), (float) (getWidth() - keyW), (float) velocityH }; }
-    float cellW() const { return gridBounds().getWidth() / (float) kNumSteps; }
+    float cellW() const { return gridBounds().getWidth() / (float) visibleSteps; }
     int stepAtX (float x) const
     {
-        const int raw = juce::jlimit (0, kNumSteps - 1, (int) ((x - gridBounds().getX()) / cellW()));
-        const int divisions = juce::jlimit (1, kNumSteps, model.advanced.gridDivision);
-        const int quantum = juce::jmax (1, kNumSteps / divisions);
-        return juce::jlimit (0, kNumSteps - 1, (raw / quantum) * quantum);
+        const int raw = juce::jlimit (0, visibleSteps - 1, (int) ((x - gridBounds().getX()) / cellW()));
+        const int divisions = juce::jlimit (1, 16, model.advanced.gridDivision);
+        const int quantum = juce::jmax (1, 16 / divisions);
+        return viewStartStep + (raw / quantum) * quantum;
     }
     int pitchAtY (float y) const
     {
@@ -245,13 +264,13 @@ private:
     {
         const auto gb = gridBounds();
         const float cw = cellW();
-        const int step = juce::jlimit (0, kNumSteps - 1, (int) ((x - gb.getX()) / cw));
+        const int step = viewStartStep + juce::jlimit (0, visibleSteps - 1, (int) ((x - gb.getX()) / cw));
         auto& P = pat();
         int count = 0;
         for (const auto& note : P.polyNotes)
             if (note.active.load() && note.startStep.load() == step) ++count;
         if (count == 0) return -1;
-        const float groupX = gb.getX() + (float) step * cw + cw * 0.11f;
+        const float groupX = gb.getX() + (float) (step - viewStartStep) * cw + cw * 0.11f;
         const float groupWidth = cw * 0.78f;
         const int wantedRank = juce::jlimit (0, count - 1,
             (int) ((x - groupX) / juce::jmax (1.0f, groupWidth) * (float) count));
@@ -270,7 +289,8 @@ private:
         if (activeNoteIndex < 0) return;
         const auto vb = velocityBounds();
         const float norm = juce::jlimit (0.0f, 1.0f, (vb.getBottom() - 4.0f - y) / (vb.getHeight() - 20.0f));
-        pat().polyNotes[(size_t) activeNoteIndex].velocity.store (juce::jlimit (1, 127, (int) std::lround (norm * 127.0f)));
+        if (modulationLane) pat().polyNotes[(size_t) activeNoteIndex].modulation.store (juce::jlimit (0, 127, (int) std::lround (norm * 127.0f)));
+        else pat().polyNotes[(size_t) activeNoteIndex].velocity.store (juce::jlimit (1, 127, (int) std::lround (norm * 127.0f)));
     }
 
     int noteAt (int step, int pitch, float x) const
@@ -283,7 +303,7 @@ private:
             const int start = n.startStep.load(), len = n.length.load();
             if (start <= step && start + len > step)
             {
-                const float edge = gridBounds().getX() + (float) (start + len) * cellW();
+                const float edge = gridBounds().getX() + (float) (start + len - viewStartStep) * cellW();
                 if (x <= edge + 2.0f) return i;
             }
         }
@@ -293,8 +313,9 @@ private:
 
     SequencerModel& model;
     Mode mode = Mode::none;
-    int activeNoteIndex = -1, grabOffset = 0;
-    bool scaleHighlight = false;
+    int activeNoteIndex = -1, grabOffset = 0, lastPaintStep = -1;
+    bool scaleHighlight = false, modulationLane = false;
+    int viewStartStep = 0;
 };
 
 class PianoRollWindow : public juce::DocumentWindow
