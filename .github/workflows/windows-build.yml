@@ -1,0 +1,31 @@
+name: Windows x64 build
+
+on:
+  push:
+    branches: [ main, master ]
+  pull_request:
+    branches: [ main, master ]
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Source feature checks
+        run: python tools/check_source.py
+
+      - name: Configure CMake
+        run: cmake -S . -B build -A x64 -DCMAKE_BUILD_TYPE=Release
+
+      - name: Build MiniDAW
+        run: cmake --build build --config Release --parallel
+
+      - name: Upload Windows application
+        uses: actions/upload-artifact@v4
+        with:
+          name: MiniDAW-Windows-x64
+          path: build/**/Release/*.exe
+          if-no-files-found: error
